@@ -1,0 +1,17 @@
+# OS & Editor clutter
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+
+# Local test deployments & logs
+_test_deploy/
+tmp/
+*.log
