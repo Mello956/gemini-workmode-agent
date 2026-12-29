@@ -37,9 +37,24 @@ flowchart LR
 
 ---
 
-## 30-Second Quick Start (Windows)
+## 30-Second Quick Start
 
-### Step 1: Clone and run the 1-click installer
+### 🤖 Lazy Mode (Recommended): Let Your AI Agent Install It
+
+If you already use Antigravity, Claude Code, Codex, Cursor, or any shell-capable AI Agent, **skip manual commands** and paste this directly to your Agent:
+
+```text
+Please install https://github.com/Mello956/gemini-workmode-agent for me:
+1. Read AGENTS.md in the repo root first and follow its non-interactive workflow strictly;
+2. Clone it into a separate repo directory, and on Windows run install.ps1 with -NonInteractive (add -IncludeClaude if I also use Claude Desktop);
+3. When done, tell me the deployed workspace path, whether ego-browser was detected (warn me about limited browser capabilities if missing), and print LAUNCH_PROMPT.txt so I can copy-paste it.
+```
+
+---
+
+### Manual Mode (Windows PowerShell)
+
+#### Step 1: Clone and run the 1-click installer
 
 Run in PowerShell (keep the git repo separate from your daily workspace folder so you never accidentally `git push` private files):
 
