@@ -37,9 +37,24 @@ flowchart LR
 
 ---
 
-## 30 秒快速开始（Windows 推荐）
+## 30 秒快速开始
 
-### 第 1 步：克隆仓库并运行一键部署脚本
+### 🤖 懒人模式（推荐）：直接发给你的 AI Agent 一键代装
+
+如果你正在使用 Antigravity、Claude Code、Codex、Cursor 或任何能执行本地命令的 Agent，**无需自己敲命令**，直接把下面这段话复制发给它即可：
+
+```text
+请帮我部署开源项目 https://github.com/Mello956/gemini-workmode-agent ：
+1. 先阅读仓库根目录的 AGENTS.md，严格按其中的非交互流程执行；
+2. 克隆到独立源码目录后，Windows 请务必带 -NonInteractive 参数运行 install.ps1（如我也用 Claude 桌面端请加上 -IncludeClaude）；
+3. 完成后告诉我部署目录、ego-browser 是否已启用（如未安装请提醒受限能力），并把生成的 LAUNCH_PROMPT.txt 原文发给我复制粘贴。
+```
+
+---
+
+### 手动模式（Windows PowerShell）
+
+#### 第 1 步：克隆仓库并运行一键部署脚本
 
 在 PowerShell 中运行（注意：仓库源码请放在与日常工作区分离的目录，避免以后误将私人文件 `git push`）：
 
