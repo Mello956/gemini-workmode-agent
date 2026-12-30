@@ -2,7 +2,7 @@
 
 **简体中文** 👉 [README.md](./README.md) | **License**: [MIT](./LICENSE) | **Platform**: Windows First (macOS / Linux Manual Compatible)
 
-> **Zero wrappers, zero OAuth scraping, zero ban risk**: Turn official **Gemini Desktop Work Mode** (and any other local-folder-capable AI desktop client) into a safe, capable local Agent equipped with **environment awareness, on-demand Skills, real browser automation, and 3-layer security guardrails**.
+> **No wrappers, no token scraping — runs directly on the official client's native Work Mode**: Turn official **Gemini Desktop Work Mode** (and any other local-folder-capable AI desktop client) into a safe, capable local Agent equipped with **environment awareness, on-demand Skills, real browser automation, and 3-layer security guardrails**.
 
 ---
 
@@ -12,7 +12,7 @@ Users love the idea of turning their official Gemini Desktop client into a light
 
 | Approach | Raw Official Client (Default Work Mode) | Unofficial Wrappers / OAuth Proxies | `gemini-workmode-agent` (`fake-agent`) |
 | :--- | :--- | :--- | :--- |
-| **Account Ban Risk** | Safe | **High** (Scraping/forwarding OAuth tokens violates TOS) | **Zero Risk** (100% native official Work Mode + manual command approval) |
+| **Compliance & Approach** | Native official | **High Risk** (Scraping/forwarding OAuth tokens violates TOS) | **No wrappers, no token extraction** — runs natively on official Work Mode |
 | **UI Freeze / Deadlock** | Interactive choice cards (e.g. `/grill me`) often fail to render and **permanently deadlock the chat** | Varies | **Anti-Freeze Guardrail**: Enforces plain-text numbered questions, eliminating card deadlocks |
 | **Windows Ergonomics** | PowerShell 5.1 `>` / `Out-File` corrupts UTF-8 scripts & `&&` throws syntax errors | Varies | **Windows-Native Fixes**: Enforces BOM-free UTF-8 file APIs + auto-discovers installed CLIs |
 | **Secret & Injection Safety** | Easily reads plaintext `.env` API keys into cloud chat; vulnerable to web prompt injection | High credential exposure risk | **3-Layer Defense**: Skips `.env*` values + Anti-Prompt-Injection + ephemeral browser cache |
@@ -68,7 +68,7 @@ What `install.ps1` does automatically:
 1. Creates a top-sorted workspace directory (defaults to `D:\_AI-Workspace`, or `~\_AI-Workspace` if `D:\` is absent);
 2. **Scans your machine for installed CLI tools** (`uv`, `pnpm`, `rg`, `fd`, `gh`, `pandoc`, `pdftotext`, `soffice`, `ffmpeg`, `sqlite3`, etc.) and injects your real toolchain into the manual;
 3. Checks for optional `ego-browser` installation;
-4. Renders `GEMINI.md`, `AGENTS.md` (and optional `CLAUDE.md`), `skills/`, and `clean-tmp.ps1` in **UTF-8 without BOM** (non-destructive: existing files inside `inbox/` and `outbox/` are never deleted on upgrades);
+4. Renders `GEMINI.md`, `AGENTS.md` (and optional `CLAUDE.md`), `skills/`, and `clean-tmp.ps1` in **UTF-8 without BOM** (`-NonInteractive` skips existing manuals by default; pass `-Force` to upgrade, which automatically backs up old files to `.backups\<yyyyMMdd-HHmmss>\`; files inside `inbox/` and `outbox/` are never touched);
 5. Optionally **pins the workspace to Windows Explorer Quick Access** for 1-click folder selection;
 6. **Copies your tailored launch instruction straight to the Windows Clipboard** (and saves a backup at `LAUNCH_PROMPT.txt`).
 
