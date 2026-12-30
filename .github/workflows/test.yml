@@ -1,0 +1,48 @@
+name: Test Suite (Windows)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    name: V1.1 Installer & V2.0 Remote MCP Tests
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Run V1.1 installer self-test suite (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\test-install.ps1
+
+      - name: Sync V2.0 dependencies and run pytest
+        working-directory: optional/remote-mcp
+        shell: pwsh
+        run: |
+          uv sync --extra dev
+          uv run pytest -v
+
+      - name: Run V2.0 PowerShell ops & emergency-stop smoke tests
+        shell: powershell
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\optional\remote-mcp\tests\test_scripts.ps1
