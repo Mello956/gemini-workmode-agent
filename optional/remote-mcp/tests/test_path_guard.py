@@ -193,9 +193,27 @@ def test_global_write_protected_files_blocked_even_with_allow_code_write(
         assert exc_info.value.code in ("WRITE_PROTECTED", "SENSITIVE_PATH")
 
 
-@pytest.mark.parametrize("code_file", ["app.py", "index.js", "main.ts", "deploy.sh", "helper.rb"])
+@pytest.mark.parametrize(
+    "code_file",
+    [
+        "app.py",
+        "index.js",
+        "main.ts",
+        "deploy.sh",
+        "helper.rb",
+        "package.json",
+        "Package.JSON",
+        "Makefile",
+        "MAKEFILE",
+        "sub/Makefile",
+        ".envrc",
+        ".ENVRC",
+        "pyproject.toml",
+        "PyProject.TOML",
+    ],
+)
 def test_allow_code_write_per_root_policy(tmp_path: Path, code_file: str) -> None:
-    """R2-H4: Ordinary code files blocked on allow_code_write=False roots, allowed on allow_code_write=True roots."""
+    """R2-H4 & T2: Code & build/hook configs blocked on allow_code_write=False roots, allowed on allow_code_write=True."""
     guard, _, _, _ = _make_guard(tmp_path)
     with pytest.raises(PathGuardError) as exc_info:
         guard.resolve("workspace", code_file, require_write=True)

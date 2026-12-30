@@ -211,7 +211,7 @@ GLOBAL_WRITE_PROTECTED_FILE_GLOBS = (
     "*.pyd",
 )
 
-# Additionally blocked from remote WRITE when root.allow_code_write == False (R2-H4)
+# Additionally blocked from remote WRITE when root.allow_code_write == False (R2-H4 & T2)
 CODE_WRITE_RESTRICTED_GLOBS = (
     "*.py",
     "*.js",
@@ -228,6 +228,10 @@ CODE_WRITE_RESTRICTED_GLOBS = (
     "*.pl",
     "*.php",
     "*.lua",
+    "package.json",
+    "makefile",
+    ".envrc",
+    "pyproject.toml",
 )
 
 
