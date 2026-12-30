@@ -1,4 +1,4 @@
-"""Unit tests for PathGuard hard filesystem boundary enforcement."""
+"""Unit tests for PathGuard hard filesystem boundary enforcement (including H2, H3, M6, M12)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
 from remote_mcp.config import RootConfig, SecurityConfig
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
@@ -71,18 +72,30 @@ def test_path_traversal_and_windows_tricks_blocked(tmp_path: Path, bad_path: str
     [
         ".env",
         ".env.production",
+        "prod.env",
         "nested/.env.local",
         "certs/server.pem",
         "private.key",
         "my_secret_config.json",
         "db_credentials.yaml",
+        "password.txt",
+        "token.json",
+        "service-account-prod.json",
+        "terraform.tfstate",
+        "oauth.db",
+        "web.config",
+        "client.ovpn",
         ".git/config",
+        "proj/.git/config",
+        "deep/repo/.git/hooks/pre-commit",
+        "deep/repo/.git/credentials",
+        "sub/.docker/config.json",
         ".ssh/id_rsa",
         "sub/id_ed25519",
         "AppData/Local/state.json",
     ],
 )
-def test_sensitive_files_hard_blocked(tmp_path: Path, secret_path: str) -> None:
+def test_sensitive_files_and_nested_git_hard_blocked(tmp_path: Path, secret_path: str) -> None:
     guard, ws, _ = _make_guard(tmp_path)
     target = ws.joinpath(*secret_path.split("/"))
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -93,11 +106,54 @@ def test_sensitive_files_hard_blocked(tmp_path: Path, secret_path: str) -> None:
     assert exc_info.value.code == "SENSITIVE_PATH"
 
 
-def test_backups_directory_write_protected(tmp_path: Path) -> None:
-    guard, _, _ = _make_guard(tmp_path)
+@pytest.mark.parametrize(
+    "protected_write_path",
+    [
+        "GEMINI.md",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "skills/code-dev.md",
+        ".agents/skills/evil.md",
+        ".claude/settings.json",
+        ".cursor/rules.md",
+        ".vscode/tasks.json",
+        ".github/workflows/ci.yml",
+        "proj/.git/HEAD",
+        ".backups/20261230-000000/file.md",
+        "conftest.py",
+        "sub/conftest.py",
+        "clean-tmp.ps1",
+        "workspace/outbox/run.ps1",
+        "workspace/outbox/run.bat",
+        "workspace/outbox/run.cmd",
+        "workspace/outbox/payload.vbs",
+    ],
+)
+def test_trusted_manuals_and_autorun_entrypoints_write_protected(tmp_path: Path, protected_write_path: str) -> None:
+    guard, ws, _ = _make_guard(tmp_path)
+    # Manuals under workspace are still readable, just never remotely writable (H3)
+    if protected_write_path in ("GEMINI.md", "skills/code-dev.md"):
+        p = ws.joinpath(*protected_write_path.split("/"))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# trusted", encoding="utf-8")
+        r = guard.resolve("workspace", protected_write_path, require_write=False, must_exist=True)
+        assert r.rel_posix == protected_write_path
+
     with pytest.raises(PathGuardError) as exc_info:
-        guard.resolve("workspace", ".backups/20261230-000000/file.md", require_write=True)
-    assert exc_info.value.code == "SENSITIVE_PATH"
+        guard.resolve("workspace", protected_write_path, require_write=True)
+    assert exc_info.value.code in ("WRITE_PROTECTED", "SENSITIVE_PATH")
+
+
+def test_root_config_rejects_drive_root_system_and_home(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError):
+        RootConfig(id="bad_drive", path="C:\\", mode="ro")
+    with pytest.raises(ValidationError):
+        RootConfig(id="bad_win", path="C:\\Windows", mode="ro")
+    with pytest.raises(ValidationError):
+        RootConfig(id="bad_home", path=str(Path.home()), mode="ro")
+    # Dedicated subdir under temp is valid
+    ok = RootConfig(id="ok_dir", path=str(tmp_path / "safe_ws"), mode="rw")
+    assert ok.id == "ok_dir"
 
 
 def test_symlink_escape_and_symlink_to_env_blocked(tmp_path: Path) -> None:

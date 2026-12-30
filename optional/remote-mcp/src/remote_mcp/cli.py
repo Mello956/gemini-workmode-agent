@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import shutil
 import sys
 from urllib.parse import quote
@@ -12,7 +13,16 @@ from urllib.parse import quote
 import uvicorn
 
 from remote_mcp import __version__
-from remote_mcp.config import generate_totp_secret, hash_password, load_config
+from remote_mcp.auth.store import OAuthStore
+from remote_mcp.config import (
+    DEFAULT_CONFIG_PATH,
+    MIN_PASSWORD_LENGTH,
+    expand_win_path,
+    generate_totp_secret,
+    hash_password,
+    load_config,
+)
+from remote_mcp.security.audit import AuditLogger
 from remote_mcp.server import create_app
 
 
@@ -49,7 +59,7 @@ def _cmd_hash_password(args: argparse.Namespace) -> int:
     if args.stdin:
         raw = sys.stdin.read().strip("\r\n")
     else:
-        raw = getpass.getpass("Enter master password (min 8 chars): ")
+        raw = getpass.getpass(f"Enter master password (min {MIN_PASSWORD_LENGTH} chars): ")
         confirm = getpass.getpass("Confirm master password: ")
         if raw != confirm:
             print("[ERROR] Passwords do not match.", file=sys.stderr)
@@ -84,6 +94,7 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
         "public_mcp_url": config.server.resource_server_url,
         "password_configured": bool(config.auth.password_hash),
         "totp_enabled": config.auth.totp_enabled,
+        "allow_dynamic_registration": config.auth.allow_dynamic_registration,
         "roots": [
             {
                 "id": r.id,
@@ -97,6 +108,37 @@ def _cmd_check_config(args: argparse.Namespace) -> int:
         "detected_cli": detected_cli,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_revoke_all(args: argparse.Namespace) -> int:
+    """Emergency revocation of all active access/refresh tokens and auth codes (M3)."""
+    config = load_config(args.config)
+    store = OAuthStore(config.storage.resolved_auth_db_path())
+    counts = store.revoke_all_tokens()
+    audit = AuditLogger(config.storage.resolved_audit_log_path())
+    audit.record(event_type="auth", action="revoke_all_tokens", status="ok", detail=counts)
+    print(json.dumps({"ok": True, "revoked": counts}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_lock_registration(args: argparse.Namespace) -> int:
+    """Toggle auth.allow_dynamic_registration in config.json after binding Gemini (H5)."""
+    raw_path = args.config or os.environ.get("REMOTE_MCP_CONFIG") or DEFAULT_CONFIG_PATH
+    cfg_path = expand_win_path(str(raw_path))
+    if not cfg_path.is_file():
+        print(f"[ERROR] Config not found: {cfg_path}", file=sys.stderr)
+        return 1
+    data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    new_val = bool(args.unlock)
+    data.setdefault("auth", {})["allow_dynamic_registration"] = new_val
+    # Validate before writing back
+    from remote_mcp.config import AppConfig
+
+    AppConfig.model_validate(data)
+    cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    state = "UNLOCKED (DCR enabled)" if new_val else "LOCKED (DCR disabled)"
+    print(json.dumps({"ok": True, "config": str(cfg_path), "registration_state": state}, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -125,6 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     p_check = sub.add_parser("check-config", help="Validate config.json and report local CLI capabilities")
     p_check.add_argument("--config", default=None, help="Path to config.json")
     p_check.set_defaults(func=_cmd_check_config)
+
+    p_revoke = sub.add_parser("revoke-all", help="Immediately revoke all active OAuth tokens and codes")
+    p_revoke.add_argument("--config", default=None, help="Path to config.json")
+    p_revoke.set_defaults(func=_cmd_revoke_all)
+
+    p_lock = sub.add_parser("lock-registration", help="Disable (or re-enable) dynamic OAuth client registration")
+    p_lock.add_argument("--config", default=None, help="Path to config.json")
+    p_lock.add_argument("--unlock", action="store_true", help="Re-enable dynamic client registration")
+    p_lock.set_defaults(func=_cmd_lock_registration)
 
     parsed = parser.parse_args(argv)
     return int(parsed.func(parsed))

@@ -4,7 +4,7 @@
 .DESCRIPTION
     Pure ASCII source for full Windows PowerShell 5.1 and PowerShell 7+ compatibility.
     Stores runtime config, scrypt password hash, SQLite OAuth DB, and audit logs under
-    %LOCALAPPDATA%\gemini-workmode-remote (outside the Git repository).
+    %LOCALAPPDATA%\gemini-workmode-remote (outside the Git repository) with tightened user ACLs.
 #>
 
 [CmdletBinding()]
@@ -88,7 +88,7 @@ if ([string]::IsNullOrWhiteSpace($WorkspacePath)) {
     if ($NonInteractive) {
         $WorkspacePath = $defaultWs
     } else {
-        $ansWs = Read-Host "Whitelisted workspace path (Enter for default: $defaultWs)"
+        $ansWs = Read-Host "Whitelisted workspace path (Enter for default: $defaultWs; never use drive root or HOME)"
         $WorkspacePath = if ([string]::IsNullOrWhiteSpace($ansWs)) { $defaultWs } else { $ansWs.Trim() }
     }
 }
@@ -116,30 +116,31 @@ if ([string]::IsNullOrWhiteSpace($PublicBaseUrl)) {
 $PublicBaseUrl = $PublicBaseUrl.Trim().TrimEnd('/')
 $parsedUri = [System.Uri]$PublicBaseUrl
 $publicHost = $parsedUri.Host
+$isPublicHttps = ($parsedUri.Scheme -eq "https")
 Write-Host "  -> Public URL    : $PublicBaseUrl/mcp" -ForegroundColor Green
 
 # [3/5] Master password hash & optional TOTP
-Write-Host "`n[3/5] Configuring OAuth 2.1 master password..." -ForegroundColor Cyan
+Write-Host "`n[3/5] Configuring OAuth 2.1 master password (min 12 chars, scrypt N=2^17)..." -ForegroundColor Cyan
 $passwordHash = ""
 $plainPassword = $env:REMOTE_MCP_SETUP_PASSWORD
 
 if (-not [string]::IsNullOrWhiteSpace($plainPassword)) {
     $passwordHash = ($plainPassword | & $VenvPython -m remote_mcp.cli hash-password --stdin)
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to hash master password from REMOTE_MCP_SETUP_PASSWORD."
+        throw "Failed to hash master password from REMOTE_MCP_SETUP_PASSWORD (must be >= 12 chars)."
     }
 } elseif ($NonInteractive) {
-    throw "In -NonInteractive mode, provide master password via env var REMOTE_MCP_SETUP_PASSWORD (min 8 chars)."
+    throw "In -NonInteractive mode, provide master password via env var REMOTE_MCP_SETUP_PASSWORD (min 12 chars)."
 } else {
-    $sec1 = Read-Host "Set master password for /login (min 8 chars, hidden)" -AsSecureString
+    $sec1 = Read-Host "Set master password for /login (min 12 chars, hidden)" -AsSecureString
     $sec2 = Read-Host "Confirm master password" -AsSecureString
     $p1 = ConvertFrom-SecureStringPlain $sec1
     $p2 = ConvertFrom-SecureStringPlain $sec2
     if ($p1 -ne $p2) {
         throw "Passwords did not match."
     }
-    if ($p1.Length -lt 8) {
-        throw "Master password must be at least 8 characters."
+    if ($p1.Length -lt 12) {
+        throw "Master password must be at least 12 characters."
     }
     $passwordHash = ($p1 | & $VenvPython -m remote_mcp.cli hash-password --stdin)
     if ($LASTEXITCODE -ne 0) {
@@ -150,9 +151,16 @@ $passwordHash = ($passwordHash | Out-String).Trim()
 
 $totpSecret = ""
 if ((-not $EnableTotp) -and (-not $NonInteractive)) {
-    $ansTotp = Read-Host "Enable optional 6-digit TOTP authenticator 2FA? [y/N]"
-    if ($ansTotp -match '^(y|yes)$') {
-        $EnableTotp = $true
+    if ($isPublicHttps) {
+        $ansTotp = Read-Host "Enable 6-digit TOTP authenticator 2FA (STRONGLY RECOMMENDED for public HTTPS)? [Y/n]"
+        if (-not ($ansTotp -match '^(n|no)$')) {
+            $EnableTotp = $true
+        }
+    } else {
+        $ansTotp = Read-Host "Enable optional 6-digit TOTP authenticator 2FA? [y/N]"
+        if ($ansTotp -match '^(y|yes)$') {
+            $EnableTotp = $true
+        }
     }
 }
 if ($EnableTotp) {
@@ -162,7 +170,7 @@ if ($EnableTotp) {
     }
     $totpObj = $totpJson | ConvertFrom-Json
     $totpSecret = $totpObj.totp_secret
-    Write-Host "  -> [IMPORTANT] Add this TOTP secret to your Authenticator app:" -ForegroundColor Yellow
+    Write-Host "  -> [IMPORTANT] Add this TOTP secret to your Authenticator app now (not shown again):" -ForegroundColor Yellow
     Write-Host "     Secret : $totpSecret" -ForegroundColor White
     Write-Host "     URI    : $($totpObj.otpauth_uri)" -ForegroundColor Gray
 }
@@ -171,13 +179,15 @@ if ($EnableTotp) {
 Write-Host "`n[4/5] Writing private runtime config..." -ForegroundColor Cyan
 $hasEgo = Test-Cli "ego-browser"
 if ((-not $EnableBrowser) -and $hasEgo -and (-not $NonInteractive)) {
-    $ansBrowser = Read-Host "ego-browser detected. Enable fetch_web remote tool? [y/N]"
+    $ansBrowser = Read-Host "ego-browser detected. Enable fetch_web remote tool (recommend setting allowed_domains)? [y/N]"
     if ($ansBrowser -match '^(y|yes)$') {
         $EnableBrowser = $true
     }
 }
 if ((-not $EnableTier3SafeCmd) -and (-not $NonInteractive)) {
-    $ansTier3 = Read-Host "Enable Tier 3 whitelisted preset commands (default: OFF)? [y/N]"
+    Write-Host "  [WARNING] Tier 3 executes local preset commands under your Windows user account." -ForegroundColor Yellow
+    Write-Host "            Only keep strictly read-only presets (e.g. git_status); never add code runners like pytest on rw roots." -ForegroundColor Yellow
+    $ansTier3 = Read-Host "Enable Tier 3 read-only preset commands (default: OFF)? [y/N]"
     if ($ansTier3 -match '^(y|yes)$') {
         $EnableTier3SafeCmd = $true
     }
@@ -230,7 +240,9 @@ $cfgObj = [ordered]@{
         max_login_failures = 5
         lockout_seconds = 900
         allow_dynamic_registration = $true
-        max_registered_clients = 50
+        max_registered_clients = 20
+        dcr_unused_client_ttl_seconds = 1800
+        dcr_rate_limit_per_hour = 15
         allowed_redirect_uri_prefixes = @(
             "https://oauth-redirect.googleusercontent.com/r/",
             "https://vertexaisearch.cloud.google.com/oauth-redirect"
@@ -242,13 +254,15 @@ $cfgObj = [ordered]@{
             id = "workspace"
             path = $WorkspacePath
             mode = "rw"
-            description = "Default fake-agent workspace (inbox/outbox/skills)"
+            description = "Default fake-agent workspace (inbox/outbox/skills; manuals & scripts are write-protected)"
         }
     )
     security = [ordered]@{
         max_read_bytes = 65536
         max_search_results = 100
         max_write_bytes = 1048576
+        max_backups_per_root = 50
+        write_rate_limit_per_minute = 60
         extra_denied_globs = @()
         extra_denied_dir_names = @()
     }
@@ -269,6 +283,8 @@ $cfgObj = [ordered]@{
         tmp_rel_dir = "workspace\tmp-browser"
         timeout_seconds = 45
         max_text_chars = 30000
+        max_url_length = 1024
+        allowed_domains = @()
     }
     safe_commands = [ordered]@{
         timeout_seconds = 60
@@ -278,19 +294,13 @@ $cfgObj = [ordered]@{
                 argv = @("git", "status", "--short", "--branch")
                 allowed_roots = @("workspace")
                 allow_rel_path_arg = $false
-                description = "Show concise git status"
+                description = "Show concise git status (read-only)"
             }
             git_diff_stat = [ordered]@{
                 argv = @("git", "diff", "--stat")
                 allowed_roots = @("workspace")
                 allow_rel_path_arg = $false
-                description = "Show git diff summary"
-            }
-            pytest_run = [ordered]@{
-                argv = @("uv", "run", "pytest", "-q")
-                allowed_roots = @("workspace")
-                allow_rel_path_arg = $true
-                description = "Run pytest suite in target workspace"
+                description = "Show git diff summary (read-only)"
             }
         }
     }
@@ -299,6 +309,17 @@ $cfgObj = [ordered]@{
 $jsonText = $cfgObj | ConvertTo-Json -Depth 10
 Write-Utf8NoBom $ConfigPath ($jsonText + "`r`n")
 Write-Host "  -> [OK] Config written to: $ConfigPath" -ForegroundColor Green
+
+# Tighten NTFS permissions on private runtime directory to current user only (M11)
+try {
+    $currentUser = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
+    if ($currentUser) {
+        & icacls.exe $DataDir /inheritance:r /grant:r "${currentUser}:(OI)(CI)F" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "  -> [OK] Tightened NTFS ACL on $DataDir (current user only)." -ForegroundColor Green
+        }
+    }
+} catch {}
 
 # [5/5] Validate config
 Write-Host "`n[5/5] Validating configuration..." -ForegroundColor Cyan
@@ -312,8 +333,10 @@ Write-Host "  Remote MCP Setup Complete! Next steps:" -ForegroundColor Green
 Write-Host "  1. Start local server : powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1"
 Write-Host "  2. Start HTTPS tunnel :"
 Write-Host "       - Tailscale  : tailscale funnel --bg $Port"
-Write-Host "       - Cloudflare : cloudflared tunnel run <your-tunnel-name>"
+Write-Host "       - Cloudflare : cloudflared tunnel run gemini-remote-mcp"
 Write-Host "  3. Bind in Gemini     : https://gemini.google.com/customize/connectors -> + Custom"
 Write-Host "       Server URL       : $PublicBaseUrl/mcp"
-Write-Host "  4. Emergency stop     : powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel"
+Write-Host "  4. Lock DCR right after binding (RECOMMENDED):"
+Write-Host "       .\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration"
+Write-Host "  5. Emergency stop     : powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel -RevokeAllTokens"
 Write-Host "============================================================`n" -ForegroundColor DarkCyan

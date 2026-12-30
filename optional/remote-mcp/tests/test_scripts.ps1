@@ -40,7 +40,8 @@ try {
 
     $cfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
     Assert-True (-not $cfgText.Contains("ScriptTestPassword#2026")) "plaintext password is NOT written to config.json"
-    Assert-True ($cfgText.Contains("scrypt`$")) "scrypt password hash is present in config.json"
+    Assert-True ($cfgText.Contains("scrypt`$131072`$")) "OWASP scrypt N=2^17 hash is present in config.json"
+    Assert-True (-not $cfgText.Contains("pytest_run")) "unsafe pytest_run preset is NOT in default config.json"
 
     Write-Host "`n[2/4] Testing start-remote.ps1 and live /healthz probe..." -ForegroundColor Cyan
     & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
@@ -48,17 +49,22 @@ try {
 
     $health = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/healthz" -Method Get -TimeoutSec 3
     Assert-True ($health.status -eq "ok") "Live /healthz returned status=ok"
+    Assert-True ($null -eq $health.version) "Live /healthz does not disclose server version"
 
     $meta = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/.well-known/oauth-authorization-server" -Method Get -TimeoutSec 3
     Assert-True ($meta.code_challenge_methods_supported -contains "S256") "Live OAuth metadata advertises PKCE S256"
 
-    Write-Host "`n[3/4] Testing view-audit.ps1..." -ForegroundColor Cyan
+    Write-Host "`n[3/4] Testing view-audit.ps1 & lock-registration CLI..." -ForegroundColor Cyan
     Assert-True (Test-Path -LiteralPath $AuditPath -PathType Leaf) "audit.jsonl was created on startup"
     $auditOut = (& (Join-Path $ScriptsDir "view-audit.ps1") -AuditLogPath $AuditPath -AsJson) | Out-String
     Assert-True ($auditOut -match "server_initialized") "view-audit.ps1 returns startup audit record"
 
-    Write-Host "`n[4/4] Testing stop-remote.ps1 (1-second emergency stop)..." -ForegroundColor Cyan
-    & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath
+    $venvPy = Join-Path $ModuleRoot ".venv\Scripts\python.exe"
+    $lockOut = (& $venvPy -m remote_mcp.cli lock-registration --config $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $lockOut -match "LOCKED") "lock-registration disables DCR cleanly"
+
+    Write-Host "`n[4/4] Testing stop-remote.ps1 (-RevokeAllTokens 1-second emergency stop)..." -ForegroundColor Cyan
+    & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath -RevokeAllTokens
     Assert-True ($LASTEXITCODE -eq 0) "stop-remote.ps1 exited 0"
 
     Start-Sleep -Milliseconds 400

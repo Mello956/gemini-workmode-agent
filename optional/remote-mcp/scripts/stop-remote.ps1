@@ -3,18 +3,22 @@
     1-second emergency kill switch for gemini-workmode-agent V2.0 Remote MCP Server & Tunnel.
 .DESCRIPTION
     Pure ASCII source for full Windows PowerShell 5.1 and PowerShell 7+ compatibility.
-    Stops the local MCP server immediately and optionally shuts down Tailscale Funnel / cloudflared.
+    Stops the local MCP server immediately, optionally revokes all OAuth tokens, and
+    safely disables Tailscale Funnel or the matching cloudflared tunnel process.
 #>
 
 [CmdletBinding()]
 param(
     [string]$ConfigPath = "",
     [switch]$StopTunnel,
+    [switch]$RevokeAllTokens,
     [ValidateSet("auto", "tailscale", "cloudflare", "none")]
-    [string]$TunnelMode = "auto"
+    [string]$TunnelMode = "auto",
+    [string]$CloudflareTunnelName = "gemini-remote-mcp"
 )
 
 $ErrorActionPreference = "Continue"
+$ModuleRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Definition)
 $DefaultDataDir = Join-Path $env:LOCALAPPDATA "gemini-workmode-remote"
 
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -64,14 +68,23 @@ if (-not $stoppedAny) {
     Write-Host "[INFO] No running Remote MCP server process was found." -ForegroundColor Gray
 }
 
-# 3. Optional tunnel kill switch
+# 3. Optional token revocation (M3)
+if ($RevokeAllTokens -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
+    $VenvPython = Join-Path $ModuleRoot ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $VenvPython -PathType Leaf) {
+        Write-Host "[REVOKE] Revoking all active OAuth tokens and codes..." -ForegroundColor Yellow
+        & $VenvPython -m remote_mcp.cli revoke-all --config $ConfigPath
+    }
+}
+
+# 4. Optional tunnel kill switch (M13: fixed Tailscale syntax & scoped cloudflared kill)
 if ($StopTunnel -and $TunnelMode -ne "none") {
     $tryTailscale = ($TunnelMode -eq "auto" -or $TunnelMode -eq "tailscale")
     $tryCloudflare = ($TunnelMode -eq "auto" -or $TunnelMode -eq "cloudflare")
 
     if ($tryTailscale -and ($null -ne (Get-Command "tailscale" -ErrorAction SilentlyContinue))) {
         Write-Host "[STOP] Disabling Tailscale Funnel on port $port..." -ForegroundColor Yellow
-        & tailscale funnel --bg=false $port off 2>$null | Out-Null
+        & tailscale funnel $port off 2>$null | Out-Null
         if ($LASTEXITCODE -ne 0) {
             & tailscale funnel reset 2>$null | Out-Null
         }
@@ -79,13 +92,17 @@ if ($StopTunnel -and $TunnelMode -ne "none") {
     }
 
     if ($tryCloudflare) {
-        $cfProcs = Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue
-        if ($cfProcs) {
+        try {
+            $cfProcs = Get-CimInstance Win32_Process -Filter "Name = 'cloudflared.exe'" -ErrorAction SilentlyContinue |
+                Where-Object {
+                    ($TunnelMode -eq "cloudflare" -and [string]::IsNullOrWhiteSpace($CloudflareTunnelName)) -or
+                    ($_.CommandLine -and $_.CommandLine -match [regex]::Escape($CloudflareTunnelName))
+                }
             foreach ($p in $cfProcs) {
-                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-                Write-Host "[OK] Stopped cloudflared process (PID=$($p.Id))." -ForegroundColor Green
+                Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
+                Write-Host "[OK] Stopped matching cloudflared tunnel process (PID=$($p.ProcessId))." -ForegroundColor Green
             }
-        }
+        } catch {}
     }
 }
 

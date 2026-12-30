@@ -1,8 +1,9 @@
-"""Tier 1 read-only tools: list_roots, list_files, read_file, search_text."""
+"""Tier 1 read-only tools: list_roots, bootstrap_workspace, list_files, read_file, search_text."""
 
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -65,9 +66,10 @@ def register_read_tools(
             )
             return json.dumps({"error": exc.code, "message": exc.reason}, ensure_ascii=False)
 
-        # 1. Load master manual (GEMINI.md -> AGENTS.md -> CLAUDE.md)
+        # 1. Load master manual (GEMINI.md -> AGENTS.md -> CLAUDE.md) with integrity hash
         manual_file = ""
         manual_content = ""
+        manual_sha256 = ""
         manual_truncated = False
         max_bytes = config.security.max_read_bytes
         for candidate_name in ("GEMINI.md", "AGENTS.md", "CLAUDE.md"):
@@ -76,6 +78,7 @@ def register_read_tools(
                 raw = m_res.abs_path.read_bytes()
                 if _is_binary_bytes(raw[:4096]):
                     continue
+                manual_sha256 = hashlib.sha256(raw).hexdigest()
                 if len(raw) > max_bytes:
                     manual_truncated = True
                     raw = raw[:max_bytes]
@@ -91,7 +94,7 @@ def register_read_tools(
             skills_dir = guard.resolve(target_root_id, "skills", require_write=False, must_exist=True, allow_dir=True)
             if skills_dir.abs_path.is_dir():
                 for child in sorted(skills_dir.abs_path.iterdir(), key=lambda p: p.name.lower()):
-                    if child.is_symlink() or not child.is_file():
+                    if not guard.is_abs_contained(root_resolved.root_abs, child) or not child.is_file():
                         continue
                     rel_str = f"skills/{child.name}"
                     if guard.is_rel_denied(["skills", child.name], for_write=False):
@@ -100,7 +103,7 @@ def register_read_tools(
         except (PathGuardError, OSError):
             pass
 
-        # 3. List inbox files (workspace/inbox -> inbox), skipping sensitive files & symlinks
+        # 3. List inbox files (workspace/inbox -> inbox), skipping sensitive files, symlinks & junctions
         inbox_rel = ""
         inbox_files: list[dict[str, Any]] = []
         for candidate_inbox in ("workspace/inbox", "inbox"):
@@ -112,7 +115,7 @@ def register_read_tools(
                 for child in sorted(inb_dir.abs_path.iterdir(), key=lambda p: p.name.lower()):
                     if len(inbox_files) >= 100:
                         break
-                    if child.is_symlink():
+                    if not guard.is_abs_contained(root_resolved.root_abs, child):
                         continue
                     rel_from_root = os.path.relpath(str(child), str(root_resolved.root_abs)).replace("\\", "/")
                     rel_parts = [p for p in rel_from_root.split("/") if p and p != "."]
@@ -137,6 +140,7 @@ def register_read_tools(
             "master_manual": {
                 "path": manual_file,
                 "found": bool(manual_file),
+                "sha256": manual_sha256,
                 "truncated": manual_truncated,
                 "content": manual_content,
             },
@@ -159,6 +163,7 @@ def register_read_tools(
             target=target_root_id,
             detail={
                 "manual_found": bool(manual_file),
+                "manual_sha256": manual_sha256[:16],
                 "skills_count": len(skill_files),
                 "inbox_count": len(inbox_files),
             },
@@ -174,7 +179,7 @@ def register_read_tools(
     ) -> str:
         """List files and subdirectories inside a whitelisted root directory.
 
-        Sensitive files (.env*, keys, secrets) and out-of-root symlinks are automatically hidden.
+        Sensitive files (.env*, keys, secrets) and out-of-root symlinks/junctions are automatically hidden.
         """
         max_depth = max(1, min(max_depth, 6))
         max_entries = max(1, min(max_entries, 500))
@@ -200,11 +205,11 @@ def register_read_tools(
             cur_path = Path(current_root)
             depth = len(cur_path.parts) - base_depth
 
-            # Prune denied or symlink directories in-place
+            # Prune denied, symlink, or NTFS junction directories in-place (M10)
             kept_dirs: list[str] = []
             for d in sorted(dirs):
                 d_abs = cur_path / d
-                if d_abs.is_symlink():
+                if not guard.is_abs_contained(target.root_abs, d_abs):
                     continue
                 rel_from_root = os.path.relpath(str(d_abs), str(target.root_abs)).replace("\\", "/")
                 rel_parts = [p for p in rel_from_root.split("/") if p and p != "."]
@@ -223,7 +228,7 @@ def register_read_tools(
                     truncated = True
                     break
                 f_abs = cur_path / f
-                if f_abs.is_symlink():
+                if not guard.is_abs_contained(target.root_abs, f_abs):
                     continue
                 rel_from_root = os.path.relpath(str(f_abs), str(target.root_abs)).replace("\\", "/")
                 rel_parts = [p for p in rel_from_root.split("/") if p and p != "."]
@@ -293,22 +298,24 @@ def register_read_tools(
 
             max_bytes = config.security.max_read_bytes
             lines_out: list[str] = []
-            total_lines = 0
             acc_bytes = 0
             truncated_by_bytes = False
+            has_more = False
             actual_end = start_line - 1
 
+            # Stop immediately once past end_line to avoid scanning huge files (M9)
             with resolved.abs_path.open("r", encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f, start=1):
-                    total_lines = idx
                     if idx < start_line:
                         continue
                     if idx > end_line:
-                        continue
+                        has_more = True
+                        break
                     formatted = f"{idx}: {line.rstrip(chr(13) + chr(10))}"
                     line_bytes = len(formatted.encode("utf-8")) + 1
                     if acc_bytes + line_bytes > max_bytes and lines_out:
                         truncated_by_bytes = True
+                        has_more = True
                         break
                     lines_out.append(formatted)
                     acc_bytes += line_bytes
@@ -329,7 +336,7 @@ def register_read_tools(
             "path": resolved.rel_posix,
             "start_line": start_line,
             "end_line": actual_end,
-            "total_lines": total_lines,
+            "has_more": has_more,
             "truncated_by_bytes": truncated_by_bytes,
             "untrusted_external_data": is_inbox,
             "content": "\n".join(lines_out),
@@ -389,65 +396,68 @@ def register_read_tools(
                 "never",
                 "--max-filesize",
                 "2M",
+                "--max-count",
+                str(limit),
             ]
             if not case_sensitive:
                 argv.append("--ignore-case")
             if file_glob.strip():
                 argv.extend(["--glob", file_glob.strip()])
-            # Never follow symlinks (default in rg, make explicit) and skip .backups
             argv.extend(["--glob", "!.backups/**"])
             argv.extend(["--", query, str(target.abs_path)])
             try:
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     argv,
                     shell=False,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=30,
                 )
-                for raw_line in proc.stdout.splitlines():
-                    if len(matches) >= limit:
-                        break
-                    # rg output when searching a directory: <filepath>:<line>:<text>
-                    # when searching a single file: <line>:<text>
-                    if target.abs_path.is_file():
-                        parts = raw_line.split(":", 1)
-                        if len(parts) != 2 or not parts[0].isdigit():
-                            continue
-                        file_abs = target.abs_path
-                        line_no = int(parts[0])
-                        snippet = parts[1]
-                    else:
-                        # Handle Windows drive letter prefix C:\...
-                        # Split carefully: drive prefix is 2 chars e.g. D:
-                        rest = raw_line
-                        prefix = ""
-                        if len(rest) >= 2 and rest[1] == ":":
-                            prefix = rest[:2]
-                            rest = rest[2:]
-                        parts = rest.split(":", 2)
-                        if len(parts) != 3 or not parts[1].isdigit():
-                            continue
-                        file_abs = Path(prefix + parts[0])
-                        line_no = int(parts[1])
-                        snippet = parts[2]
+                assert proc.stdout is not None
+                try:
+                    for raw_line in proc.stdout:
+                        if len(matches) >= limit:
+                            proc.terminate()
+                            break
+                        raw_line = raw_line.rstrip("\r\n")
+                        if target.abs_path.is_file():
+                            parts = raw_line.split(":", 1)
+                            if len(parts) != 2 or not parts[0].isdigit():
+                                continue
+                            file_abs = target.abs_path
+                            line_no = int(parts[0])
+                            snippet = parts[1]
+                        else:
+                            rest = raw_line
+                            prefix = ""
+                            if len(rest) >= 2 and rest[1] == ":":
+                                prefix = rest[:2]
+                                rest = rest[2:]
+                            parts = rest.split(":", 2)
+                            if len(parts) != 3 or not parts[1].isdigit():
+                                continue
+                            file_abs = Path(prefix + parts[0])
+                            line_no = int(parts[1])
+                            snippet = parts[2]
 
+                        if not guard.is_abs_contained(target.root_abs, file_abs):
+                            continue
+                        try:
+                            rel_str = os.path.relpath(str(file_abs), str(target.root_abs)).replace("\\", "/")
+                        except ValueError:
+                            continue
+                        rel_parts = [p for p in rel_str.split("/") if p and p != "."]
+                        if ".." in rel_parts or guard.is_rel_denied(rel_parts, for_write=False):
+                            continue
+                        matches.append({"path": rel_str, "line": line_no, "text": snippet[:300]})
+                finally:
+                    proc.stdout.close()
                     try:
-                        rel_str = os.path.relpath(str(file_abs), str(target.root_abs)).replace("\\", "/")
-                    except ValueError:
-                        continue
-                    rel_parts = [p for p in rel_str.split("/") if p and p != "."]
-                    if ".." in rel_parts or guard.is_rel_denied(rel_parts, for_write=False):
-                        continue
-                    matches.append(
-                        {
-                            "path": rel_str,
-                            "line": line_no,
-                            "text": snippet[:300],
-                        }
-                    )
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
             except (OSError, subprocess.SubprocessError):
                 engine = "python"
                 matches.clear()
@@ -463,7 +473,7 @@ def register_read_tools(
                     dirs[:] = [
                         d
                         for d in sorted(dirs)
-                        if not (cur_p / d).is_symlink()
+                        if guard.is_abs_contained(target.root_abs, cur_p / d)
                         and d.lower() != ".backups"
                         and not guard.is_rel_denied(
                             [p for p in os.path.relpath(str(cur_p / d), str(target.root_abs)).replace("\\", "/").split("/") if p and p != "."],
@@ -472,7 +482,7 @@ def register_read_tools(
                     ]
                     for f in sorted(files):
                         f_abs = cur_p / f
-                        if f_abs.is_symlink():
+                        if not guard.is_abs_contained(target.root_abs, f_abs):
                             continue
                         if file_glob.strip() and not fnmatch.fnmatch(f, file_glob.strip()):
                             continue

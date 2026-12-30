@@ -19,6 +19,27 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 DEFAULT_DATA_DIR = "%LOCALAPPDATA%\\gemini-workmode-remote"
 DEFAULT_CONFIG_PATH = "%LOCALAPPDATA%\\gemini-workmode-remote\\config.json"
 
+MIN_PASSWORD_LENGTH = 12
+DEFAULT_SCRYPT_N = 131072  # 2^17 (OWASP recommended minimum)
+SCRYPT_MAXMEM = 256 * 1024 * 1024  # 256 MiB required for N=2^17, r=8
+
+FORBIDDEN_SYSTEM_PATHS_LOWER = frozenset(
+    {
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+        "c:\\users",
+        "/",
+        "/etc",
+        "/usr",
+        "/var",
+        "/root",
+        "/bin",
+        "/sbin",
+    }
+)
+
 
 def expand_win_path(raw: str) -> Path:
     """Expand environment variables and ~ then resolve to an absolute Path."""
@@ -26,12 +47,20 @@ def expand_win_path(raw: str) -> Path:
     return Path(expanded).resolve()
 
 
-def hash_password(password: str, *, n: int = 16384, r: int = 8, p: int = 1) -> str:
-    """Hash a master password with scrypt (stdlib, zero external crypto deps)."""
-    if not password or len(password) < 8:
-        raise ValueError("Master password must be at least 8 characters long.")
+def hash_password(password: str, *, n: int = DEFAULT_SCRYPT_N, r: int = 8, p: int = 1) -> str:
+    """Hash a master password with scrypt (OWASP-aligned N=2^17, zero external deps)."""
+    if not password or len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"Master password must be at least {MIN_PASSWORD_LENGTH} characters long.")
     salt = secrets.token_bytes(16)
-    dk = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=32)
+    dk = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        maxmem=SCRYPT_MAXMEM,
+        dklen=32,
+    )
     salt_b64 = base64.urlsafe_b64encode(salt).decode("ascii")
     dk_b64 = base64.urlsafe_b64encode(dk).decode("ascii")
     return f"scrypt${n}${r}${p}${salt_b64}${dk_b64}"
@@ -50,7 +79,15 @@ def verify_password(password: str, stored_hash: str) -> bool:
         expected = base64.urlsafe_b64decode(parts[5].encode("ascii"))
     except Exception:
         return False
-    actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=len(expected))
+    actual = hashlib.scrypt(
+        password.encode("utf-8"),
+        salt=salt,
+        n=n,
+        r=r,
+        p=p,
+        maxmem=SCRYPT_MAXMEM,
+        dklen=len(expected),
+    )
     return hmac.compare_digest(actual, expected)
 
 
@@ -70,21 +107,34 @@ def _totp_at(secret_b32: str, counter: int, digits: int = 6) -> str:
     return str(code_int % (10**digits)).zfill(digits)
 
 
-def verify_totp(secret_b32: str, code: str, *, period: int = 30, window: int = 1, now: float | None = None) -> bool:
-    """Verify a 6-digit RFC 6238 TOTP code with +/- window step tolerance."""
+def verify_totp_step(
+    secret_b32: str,
+    code: str,
+    *,
+    period: int = 30,
+    window: int = 1,
+    now: float | None = None,
+) -> int | None:
+    """Verify a 6-digit RFC 6238 TOTP code and return the matched time step (for replay protection)."""
     cleaned = code.strip().replace(" ", "")
     if not secret_b32 or len(cleaned) != 6 or not cleaned.isdigit():
-        return False
+        return None
     ts = int(time.time() if now is None else now)
     step = ts // period
     for delta in range(-window, window + 1):
+        candidate_step = step + delta
         try:
-            candidate = _totp_at(secret_b32, step + delta)
+            candidate = _totp_at(secret_b32, candidate_step)
         except Exception:
-            return False
+            return None
         if hmac.compare_digest(candidate, cleaned):
-            return True
-    return False
+            return candidate_step
+    return None
+
+
+def verify_totp(secret_b32: str, code: str, *, period: int = 30, window: int = 1, now: float | None = None) -> bool:
+    """Verify a 6-digit RFC 6238 TOTP code with +/- window step tolerance."""
+    return verify_totp_step(secret_b32, code, period=period, window=window, now=now) is not None
 
 
 class ServerConfig(BaseModel):
@@ -153,7 +203,9 @@ class AuthConfig(BaseModel):
     max_login_failures: int = Field(default=5, ge=1, le=20)
     lockout_seconds: int = Field(default=900, ge=30, le=86400)
     allow_dynamic_registration: bool = True
-    max_registered_clients: int = Field(default=50, ge=1, le=500)
+    max_registered_clients: int = Field(default=20, ge=1, le=200)
+    dcr_unused_client_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    dcr_rate_limit_per_hour: int = Field(default=15, ge=1, le=200)
     allowed_redirect_uri_prefixes: list[str] = Field(
         default_factory=lambda: [
             "https://oauth-redirect.googleusercontent.com/r/",
@@ -175,6 +227,30 @@ class RootConfig(BaseModel):
     mode: Literal["ro", "rw"] = "ro"
     description: str = ""
 
+    @field_validator("path")
+    @classmethod
+    def _validate_safe_root(cls, v: str) -> str:
+        resolved = expand_win_path(v)
+        # Reject filesystem/drive roots (e.g. C:\, D:\, /)
+        if resolved == resolved.parent:
+            raise ValueError(f"Refusing to expose drive/filesystem root as workspace: '{resolved}'")
+
+        norm = os.path.normcase(str(resolved)).rstrip("\\/")
+        if norm in FORBIDDEN_SYSTEM_PATHS_LOWER:
+            raise ValueError(f"Refusing to expose protected system directory: '{resolved}'")
+
+        # Reject OS user home directory itself (must use a dedicated subdirectory)
+        try:
+            home_norm = os.path.normcase(str(Path.home().resolve())).rstrip("\\/")
+            if norm == home_norm:
+                raise ValueError(
+                    f"Refusing to expose user home directory directly ('{resolved}'). Use a dedicated subfolder."
+                )
+        except RuntimeError:
+            pass
+
+        return v
+
     def resolved_path(self) -> Path:
         return expand_win_path(self.path)
 
@@ -183,6 +259,8 @@ class SecurityConfig(BaseModel):
     max_read_bytes: int = Field(default=65536, ge=1024, le=1048576)
     max_search_results: int = Field(default=100, ge=1, le=500)
     max_write_bytes: int = Field(default=1048576, ge=1024, le=10485760)
+    max_backups_per_root: int = Field(default=50, ge=5, le=1000)
+    write_rate_limit_per_minute: int = Field(default=60, ge=1, le=600)
     extra_denied_globs: list[str] = Field(default_factory=list)
     extra_denied_dir_names: list[str] = Field(default_factory=list)
 
@@ -206,6 +284,8 @@ class BrowserToolsConfig(BaseModel):
     tmp_rel_dir: str = "workspace\\tmp-browser"
     timeout_seconds: int = Field(default=45, ge=5, le=180)
     max_text_chars: int = Field(default=30000, ge=1000, le=200000)
+    max_url_length: int = Field(default=1024, ge=64, le=4096)
+    allowed_domains: list[str] = Field(default_factory=list)
 
 
 class CommandPreset(BaseModel):

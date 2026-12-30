@@ -2,8 +2,10 @@
 
 Security properties:
 - Authorization codes, access tokens, and refresh tokens are stored as SHA-256 digests only.
-- Refresh token rotation revokes the previous refresh token atomically.
-- Login failure tracking enforces lockout windows against online brute force.
+- Refresh token rotation revokes the previous refresh token atomically AND records it so
+  replaying an already-rotated refresh token revokes the entire token family (M3).
+- Unused dynamically registered clients expire automatically (H5) and DCR is rate-limited.
+- TOTP time steps are recorded to prevent replay within the validity window (H6).
 """
 
 from __future__ import annotations
@@ -87,6 +89,11 @@ class OAuthStore:
                     created_at REAL NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS dcr_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS pending_auth (
                     request_id TEXT PRIMARY KEY,
                     csrf_token TEXT NOT NULL,
@@ -133,24 +140,67 @@ class OAuthStore:
                     expires_at INTEGER
                 );
 
+                CREATE TABLE IF NOT EXISTS rotated_refresh_tokens (
+                    token_hash TEXT PRIMARY KEY,
+                    family_id TEXT NOT NULL,
+                    rotated_at REAL NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS login_attempts (
                     bucket_key TEXT PRIMARY KEY,
                     failures INTEGER NOT NULL,
                     locked_until REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS totp_used_steps (
+                    step INTEGER PRIMARY KEY,
+                    used_at REAL NOT NULL
+                );
                 """
             )
 
-    def purge_expired(self, now: float | None = None) -> None:
+    def purge_expired(self, now: float | None = None, *, unused_client_ttl: int = 1800) -> None:
         ts = time.time() if now is None else now
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM pending_auth WHERE expires_at <= ?", (ts,))
             conn.execute("DELETE FROM auth_codes WHERE expires_at <= ?", (ts,))
             conn.execute("DELETE FROM access_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?", (int(ts),))
             conn.execute("DELETE FROM refresh_tokens WHERE expires_at IS NOT NULL AND expires_at <= ?", (int(ts),))
+            conn.execute("DELETE FROM dcr_events WHERE ts <= ?", (ts - 3600.0,))
+            conn.execute("DELETE FROM totp_used_steps WHERE used_at <= ?", (ts - 300.0,))
+            conn.execute("DELETE FROM rotated_refresh_tokens WHERE rotated_at <= ?", (ts - 86400.0 * 30,))
+            # Clean up stale login attempt buckets older than 24h and not currently locked
+            conn.execute(
+                "DELETE FROM login_attempts WHERE updated_at <= ? AND locked_until <= ?",
+                (ts - 86400.0, ts),
+            )
+            # Expire dynamically registered clients that were never bound to any token/code
+            cutoff = ts - float(unused_client_ttl)
+            conn.execute(
+                """
+                DELETE FROM oauth_clients
+                WHERE created_at <= ?
+                  AND client_id NOT IN (SELECT DISTINCT client_id FROM access_tokens)
+                  AND client_id NOT IN (SELECT DISTINCT client_id FROM refresh_tokens)
+                  AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_codes)
+                  AND client_id NOT IN (SELECT DISTINCT client_id FROM pending_auth)
+                """,
+                (cutoff,),
+            )
 
-    # --- Clients ---
+    # --- Clients & DCR rate limit ---
+    def check_and_record_dcr_rate(self, max_per_hour: int, now: float | None = None) -> bool:
+        ts = time.time() if now is None else now
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM dcr_events WHERE ts <= ?", (ts - 3600.0,))
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM dcr_events").fetchone()
+            cnt = int(row["cnt"]) if row else 0
+            if cnt >= max_per_hour:
+                return False
+            conn.execute("INSERT INTO dcr_events (ts) VALUES (?)", (ts,))
+            return True
+
     def count_clients(self) -> int:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM oauth_clients").fetchone()
@@ -387,6 +437,21 @@ class OAuthStore:
                 expires_at=int(exp) if exp is not None else None,
             )
 
+    def detect_and_revoke_replayed_refresh(self, raw_token: str) -> str | None:
+        """If raw_token was already rotated earlier, revoke the entire token family and return family_id."""
+        digest = sha256_hex(raw_token)
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT family_id FROM rotated_refresh_tokens WHERE token_hash = ?",
+                (digest,),
+            ).fetchone()
+            if not row:
+                return None
+            family_id = row["family_id"]
+            conn.execute("DELETE FROM access_tokens WHERE family_id = ?", (family_id,))
+            conn.execute("DELETE FROM refresh_tokens WHERE family_id = ?", (family_id,))
+            return family_id
+
     def rotate_refresh_token(
         self,
         *,
@@ -411,6 +476,10 @@ class OAuthStore:
                 return False
             family_id = row["family_id"]
             conn.execute("DELETE FROM refresh_tokens WHERE token_hash = ?", (old_digest,))
+            conn.execute(
+                "INSERT OR REPLACE INTO rotated_refresh_tokens (token_hash, family_id, rotated_at) VALUES (?, ?, ?)",
+                (old_digest, family_id, time.time()),
+            )
             conn.execute("DELETE FROM access_tokens WHERE family_id = ?", (family_id,))
             conn.execute(
                 """
@@ -447,6 +516,32 @@ class OAuthStore:
             conn.execute("DELETE FROM refresh_tokens WHERE family_id = ?", (family_id,))
             return True
 
+    def revoke_all_tokens(self) -> dict[str, int]:
+        """Emergency revocation of all active access tokens, refresh tokens, auth codes, and pending requests."""
+        with self._lock, self._connect() as conn:
+            c_acc = conn.execute("DELETE FROM access_tokens").rowcount
+            c_ref = conn.execute("DELETE FROM refresh_tokens").rowcount
+            c_code = conn.execute("DELETE FROM auth_codes").rowcount
+            c_pend = conn.execute("DELETE FROM pending_auth").rowcount
+            return {
+                "access_tokens": c_acc,
+                "refresh_tokens": c_ref,
+                "auth_codes": c_code,
+                "pending_auth": c_pend,
+            }
+
+    # --- TOTP replay guard ---
+    def try_consume_totp_step(self, step: int) -> bool:
+        """Atomically mark a TOTP step as used; returns False if already consumed (replay blocked)."""
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM totp_used_steps WHERE used_at <= ?", (now - 300.0,))
+            try:
+                conn.execute("INSERT INTO totp_used_steps (step, used_at) VALUES (?, ?)", (step, now))
+                return True
+            except sqlite3.IntegrityError:
+                return False
+
     # --- Login brute-force protection ---
     def get_lockout_remaining(self, bucket_key: str) -> int:
         now = time.time()
@@ -461,10 +556,7 @@ class OAuthStore:
             return max(0, int(remaining))
 
     def record_login_failure(self, bucket_key: str, *, max_failures: int, lockout_seconds: int) -> tuple[int, int]:
-        """Increment failures and apply lockout once threshold reached.
-
-        Returns (failures_count, lockout_remaining_seconds).
-        """
+        """Increment failures and apply lockout once threshold reached."""
         now = time.time()
         with self._lock, self._connect() as conn:
             row = conn.execute(

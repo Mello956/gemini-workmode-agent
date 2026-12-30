@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import secrets
 import time
-from typing import Any
 from urllib.parse import urlencode, urlparse
 
 from pydantic import AnyUrl
@@ -121,6 +120,21 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
                 error_description="Dynamic client registration is disabled.",
             )
 
+        # Clean up expired unused DCR clients first to prevent slot exhaustion DoS (H5)
+        self._store.purge_expired(unused_client_ttl=self._config.auth.dcr_unused_client_ttl_seconds)
+
+        if not self._store.check_and_record_dcr_rate(self._config.auth.dcr_rate_limit_per_hour):
+            self._audit.record(
+                event_type="security_block",
+                action="register_client",
+                status="denied",
+                detail={"reason": "dcr_rate_limited"},
+            )
+            raise RegistrationError(
+                error="invalid_client_metadata",
+                error_description="Dynamic client registration rate limit exceeded; try again later.",
+            )
+
         if not client_info.redirect_uris:
             raise RegistrationError(
                 error="invalid_redirect_uri",
@@ -166,6 +180,8 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         )
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        self._store.purge_expired(unused_client_ttl=self._config.auth.dcr_unused_client_ttl_seconds)
+
         redirect_str = str(params.redirect_uri)
         if not self.is_redirect_uri_allowed(redirect_str):
             self._audit.record(
@@ -329,6 +345,16 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             return None
         stored = self._store.get_refresh_token(client.client_id, refresh_token)
         if stored is None:
+            # M3: Detect refresh token replay and revoke the entire token family immediately
+            replayed_family = self._store.detect_and_revoke_replayed_refresh(refresh_token)
+            if replayed_family is not None:
+                self._audit.record(
+                    event_type="security_block",
+                    action="refresh_token_replay",
+                    status="denied",
+                    client_id=client.client_id,
+                    detail={"reason": "rotated_refresh_replayed_family_revoked", "family_id": replayed_family},
+                )
             return None
         return RefreshToken(
             token=refresh_token,
@@ -346,7 +372,6 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         scopes: list[str],
     ) -> OAuthToken:
         granted_scopes = scopes or refresh_token.scopes or [DEFAULT_SCOPE]
-        # Ensure requested scopes do not exceed original granted scopes
         original_set = set(refresh_token.scopes)
         if not set(granted_scopes).issubset(original_set):
             raise TokenError(error="invalid_scope", error_description="Requested scopes exceed original grant.")

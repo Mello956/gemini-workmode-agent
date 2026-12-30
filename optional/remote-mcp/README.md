@@ -17,21 +17,30 @@ flowchart LR
 
 ---
 
-## 安全设计亮点（代码级硬护栏，AI 无法绕过）
+## 安全设计（代码级纵深防御）
+
+> 本模块通过多层代码级安全边界大幅缩小远程攻击面（具体已知边界与上线必做项见下方「安全注意事项」）。
 
 1. **完整 OAuth 2.1 + PKCE (`S256`) + RFC 9728 / RFC 7591**：
    - 自动发现元数据：`/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server`、`/register`、`/authorize`、`/token`、`/revoke`；
-   - **严格 `redirect_uri` 白名单**：默认仅放行 `https://oauth-redirect.googleusercontent.com/r/*`（Gemini 网页端）与 `https://vertexaisearch.cloud.google.com/oauth-redirect`；
-   - **主密码 `scrypt` 哈希 + CSRF + 防爆破锁定**（可选开启 6 位 TOTP 动态验证码）；
-   - SQLite 仅存 Token 的 SHA-256 摘要，Refresh Token 自动轮换且重启电脑不掉登；
-   - 运行态配置、数据库与日志全部存在 `%LOCALAPPDATA%\gemini-workmode-remote\`，与 Git 仓库完全隔离。
+   - **严格 `redirect_uri` 白名单**：默认仅放行 `https://oauth-redirect.googleusercontent.com/r/*`（Gemini 网页端）与 `https://vertexaisearch.cloud.google.com/oauth-redirect`；授权页展示**完整 `redirect_uri` 与 `client_id`** 供核对；
+   - **强主密码（≥12 位，`scrypt N=2^17`）+ CSRF + 按来源 IP 限流 + 可选 TOTP 6 位动态验证码（防重放）**；
+   - **防 DCR 占满与一键关门**：闲置动态客户端自动过期并限速，绑定 Gemini 后可运行 `remote-mcp lock-registration` 一键关闭动态注册；
+   - SQLite 仅存 Token 的 SHA-256 摘要，Refresh Token 自动轮换且**检测到重放时自动吊销整个令牌族**；随时可用 `remote-mcp revoke-all` 吊销全部设备；
+   - 运行态配置、数据库与日志存在 `%LOCALAPPDATA%\gemini-workmode-remote\`（并收紧 NTFS ACL 仅当前用户可读），与 Git 仓库完全隔离。
 2. **三档权限分级控制**：
-   - **Tier 1 只读检索（默认开）**：`bootstrap_workspace`（1 次调用自动挂载 `GEMINI.md` + `skills/` 清单 + `inbox/` 文件列表）、`list_roots`、`list_files`、`read_file`（行号分页）、`search_text`（优先 `rg`）。硬封死 `..` 路径穿越、符号链接逃逸、NTFS 备用数据流、Windows 保留名以及 `.env*`、`*.pem`、`*.key`、`*secret*`、`*credential*`、`.git/config`、`.ssh` 等敏感路径。
-   - **Tier 2 可控写入与原子工具（默认开）**：`write_file`、`edit_file`（仅允许 `rw` 根目录，**覆盖旧文件前强制备份到 `.backups\<timestamp>\`**，备份失败硬阻断，原子写无 BOM UTF-8）；`convert_doc`（固定参数封装 `pdftotext`/`pandoc`/`soffice`，绝不覆盖原件，默认输出 `outbox/`）；可选 `fetch_web`（封装 `ego-browser`，带 SSRF 内网拦截与阅后即焚清理，默认关）。
-   - **Tier 3 受控命令（默认关闭）**：`list_safe_commands`、`run_safe_command`。绝不暴露任意 Shell，仅能跑你在 `config.json` 中人工写死的 `argv` 预设（`shell=False`、60 秒超时、剥离敏感环境变量）。
-3. **1 秒物理急停与全量审计**：
-   - 每次登录、工具调用、越界拦截都会写入 `audit.jsonl`（自动脱敏，不记密码与 Token）；
-   - 随时运行 `stop-remote.ps1 -StopTunnel` 一键关停本地服务并切断公网隧道。
+   - **Tier 1 只读检索（默认开）**：`bootstrap_workspace`（1 次调用自动挂载 `GEMINI.md` 含完整性哈希 + `skills/` 清单 + `inbox/` 文件列表）、`list_roots`、`list_files`、`read_file`、`search_text`。硬封死 `..` 路径穿越、符号链接与 Windows Junction 逃逸、NTFS 备用数据流、任意深度嵌套 `.git/config` 与 `.git/hooks`、以及 `.env*`/`*.env`/`*.pem`/`*.key`/`*secret*`/`*password*`/`*token*`/`service-account*.json`/`terraform.tfstate*`/`*.db` 等敏感文件。
+   - **Tier 2 可控写入与原子工具（默认开）**：`write_file`、`edit_file`（保留 CRLF/LF、捕获非 UTF-8 编码、支持 `expected_sha256` 乐观锁、写限流；**远程禁止改写 `GEMINI.md`/`AGENTS.md`/`CLAUDE.md`/`skills/`/`.git/`/`.vscode/`/`.agents/`/`conftest.py` 与 `.ps1`/`.bat`/`.cmd` 等自动执行入口**；覆写前强制备份到 `.backups\<timestamp>\` 并自动保留最近 50 份）；`convert_doc`（输出严格限定在 `outbox/` 且固定后缀、`pandoc --sandbox`、`soffice` 独立临时 profile、返回带不可信数据标记）；可选 `fetch_web`（封装 `ego-browser`，强制 `ip.is_global` + 封死 Tailscale `100.64.0.0/10`、`.ts.net` 等内网后缀 + 跳转后二次校验 + 可选域名白名单 + 阅后即焚，默认关）。
+   - **Tier 3 受控命令（默认关闭）**：`list_safe_commands`、`run_safe_command`。绝不暴露任意 Shell，默认仅提供只读 `git_status` / `git_diff_stat` 预设（**不内置 `pytest` 等任意代码执行器**），启动前解析绝对可执行路径（`shell=False`、60 秒超时、剥离敏感环境变量）。
+3. **1 秒物理急停与多份轮转审计**：
+   - 每次登录、工具调用、越界拦截都会写入 `audit.jsonl`（保留最近 5 份轮转、自动脱敏密码/Token/URL query 参数）；
+   - 随时运行 `stop-remote.ps1 -StopTunnel -RevokeAllTokens` 一键关停服务、吊销全部令牌并切断公网隧道。
+
+### 上线前安全必做项
+- 公网暴露时**强烈建议开启 6 位 TOTP 动态验证码**；
+- 在 Gemini 网页端完成绑定后，立即执行 `.\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration` 关闭动态客户端注册（重绑时可 `--unlock`）；
+- 若开启 `fetch_web`，请在 `config.json` 中配置 `browser_tools.allowed_domains` 域名白名单，降低被提示词注入经 URL 外传数据的风险；
+- 若开启 Tier 3 预设命令，切勿在可写（`rw`）目录上配置 `pytest`、`npm test` 等会执行仓库代码的预设。
 
 ---
 
@@ -129,7 +138,9 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 | :--- | :--- |
 | **开机登录静默自启**（无黑框、无需管理员） | `powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1` |
 | **卸载开机自启** | `powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1 -Uninstall` |
-| **1 秒物理急停**（停服务 + 关隧道） | `powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel` |
+| **1 秒物理急停**（停服务 + 吊销令牌 + 关隧道） | `powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel -RevokeAllTokens` |
+| **绑定完成后关闭公网动态注册（推荐）** | `.\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration` |
+| **紧急吊销全部已授权设备令牌** | `.\.venv\Scripts\python.exe -m remote_mcp.cli revoke-all` |
 | **查看最近 30 条远程操作审计日志** | `powershell -ExecutionPolicy Bypass -File .\scripts\view-audit.ps1` |
 | **只看被拦截的安全事件** | `powershell -ExecutionPolicy Bypass -File .\scripts\view-audit.ps1 -BlockedOnly` |
 | **校验配置与本机 CLI 工具** | `.\.venv\Scripts\python.exe -m remote_mcp.cli check-config` |
@@ -148,7 +159,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 ## 运行自动化测试
 
 ```powershell
-# Python 安全、备份、OAuth 2.1 与 MCP 端到端测试（42 项）
+# Python 安全、备份、OAuth 2.1 与 MCP 端到端测试（83 项）
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Windows 运维脚本与 1 秒急停实测

@@ -1,4 +1,4 @@
-"""Unit tests for V1.1-grade atomic backup-before-write invariants."""
+"""Unit tests for V1.1-grade atomic backup-before-write invariants & retention pruning (M7)."""
 
 from __future__ import annotations
 
@@ -39,11 +39,27 @@ def test_overwrite_creates_distinct_same_second_backups(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "VERSION_3"
 
 
+def test_backup_retention_prunes_oldest_snapshots(tmp_path: Path) -> None:
+    target = tmp_path / "doc.md"
+    safe_write_utf8_file(root_abs=tmp_path, target_abs=target, rel_posix="doc.md", content="V0")
+    for i in range(1, 6):
+        safe_write_utf8_file(
+            root_abs=tmp_path,
+            target_abs=target,
+            rel_posix="doc.md",
+            content=f"V{i}",
+            max_backups=3,
+        )
+    snapshots = sorted([p for p in (tmp_path / ".backups").iterdir() if p.is_dir()], key=lambda p: p.name)
+    assert len(snapshots) == 3
+    contents = [s.joinpath("doc.md").read_text(encoding="utf-8") for s in snapshots]
+    assert contents == ["V2", "V3", "V4"]
+
+
 def test_backup_failure_blocks_overwrite_completely(tmp_path: Path) -> None:
     target = tmp_path / "important.md"
     target.write_text("KEEP_ORIGINAL_SAFE", encoding="utf-8")
 
-    # Place a regular file where .backups directory must be created
     (tmp_path / ".backups").write_text("blocker", encoding="utf-8")
 
     with pytest.raises(BackupWriteError):

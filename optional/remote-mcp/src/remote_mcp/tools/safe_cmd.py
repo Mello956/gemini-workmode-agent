@@ -1,10 +1,19 @@
-"""Tier 3 controlled preset command runner (disabled by default; zero shell interpolation)."""
+"""Tier 3 controlled preset command runner (disabled by default; zero shell interpolation).
+
+Hardening (H1):
+- Resolves preset argv[0] to an absolute executable path via shutil.which (prevents PATH hijacking).
+- Never ships arbitrary code-execution presets (such as pytest) by default.
+- Enforces shell=False, strict working-directory containment, argument sanitization,
+  sensitive environment stripping, timeout, and output truncation.
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
@@ -35,6 +44,13 @@ def _build_sanitized_env() -> dict[str, str]:
             continue
         clean[k] = v
     return clean
+
+
+def _resolve_executable(cmd0: str) -> str | None:
+    p = Path(cmd0)
+    if p.is_absolute():
+        return str(p) if p.is_file() else None
+    return shutil.which(cmd0)
 
 
 def register_safe_command_tools(
@@ -102,6 +118,16 @@ def register_safe_command_tools(
                 ensure_ascii=False,
             )
 
+        resolved_exe = _resolve_executable(preset.argv[0])
+        if not resolved_exe:
+            return json.dumps(
+                {
+                    "error": "EXECUTABLE_NOT_FOUND",
+                    "message": f"Executable '{preset.argv[0]}' for preset '{preset_name}' was not found on host.",
+                },
+                ensure_ascii=False,
+            )
+
         try:
             cwd_resolved = guard.resolve(
                 root_id,
@@ -122,7 +148,7 @@ def register_safe_command_tools(
             )
             return json.dumps({"error": exc.code, "message": exc.reason}, ensure_ascii=False)
 
-        argv = list(preset.argv)
+        argv = [resolved_exe, *preset.argv[1:]]
         if target_rel_path.strip():
             if not preset.allow_rel_path_arg:
                 return json.dumps(

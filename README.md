@@ -104,8 +104,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 如果你想在出门时用 **手机 Gemini App** 或公司电脑浏览器，直接安全地读写家里电脑上的 `_AI-Workspace`（不依赖 Antigravity、不提取 Token），可以启用本仓库内置的可选模块 **[optional/remote-mcp/README.md](./optional/remote-mcp/README.md)**：
 
 - **原生官方协议**：内置完整 **OAuth 2.1 + PKCE (`S256`) + RFC 9728 / DCR** 与 **Streamable HTTP MCP**，直接对接 `gemini.google.com/customize/connectors`；
-- **代码级硬安全边界**：白名单目录 `ro`/`rw` 分级、符号链接与路径穿越拦截、硬封死 `.env*`/密钥、覆写前强制 `.backups/` 备份、Tier 3 白名单预设命令默认关闭；
-- **Windows 省心运维**：自带一键初始化、开机静默自启、全量 `audit.jsonl` 审计日志与 `stop-remote.ps1 -StopTunnel` **1 秒物理急停**（同时支持 Tailscale Funnel 与 Cloudflare Tunnel）。
+- **代码级纵深防御**：白名单目录 `ro`/`rw` 分级、符号链接与 Windows Junction 逃逸拦截、硬封死 `.env*`/密钥与嵌套 `.git`、远程禁止篡改 `GEMINI.md`/`skills/` 及脚本入口、覆写前强制 `.backups/` 备份、Tier 3 只读预设命令默认关闭；
+- **Windows 省心运维**：自带一键初始化（自动收紧配置目录 ACL）、开机静默自启、多份轮转 `audit.jsonl` 审计日志、绑定后 `lock-registration` 关闭动态注册，以及 `stop-remote.ps1 -StopTunnel -RevokeAllTokens` **1 秒物理急停**（同时支持 Tailscale Funnel 与 Cloudflare Tunnel）。
 
 ---
 

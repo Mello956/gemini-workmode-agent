@@ -1,4 +1,4 @@
-"""V1.1-grade atomic backup-before-write engine (UTF-8 without BOM).
+"""V1.1-grade atomic backup-before-write engine (UTF-8 without BOM) with retention pruning.
 
 Guarantees:
 1. Refuses to overwrite a directory.
@@ -7,6 +7,7 @@ Guarantees:
 3. Same-second consecutive backups never collide (increments -01, -02, ...).
 4. Any backup creation or copy failure blocks the overwrite completely.
 5. Writes UTF-8 without BOM via temp file + atomic os.replace().
+6. Prunes oldest backup snapshots beyond max_backups to prevent disk exhaustion.
 """
 
 from __future__ import annotations
@@ -42,22 +43,43 @@ def _is_under_dir(candidate: Path, base_dir: Path) -> bool:
 
 
 def resolve_unique_backup_root(root_abs: Path) -> Path:
-    """Resolve a unique timestamped directory under <root_abs>/.backups/."""
+    """Resolve a strictly monotonic timestamped directory under <root_abs>/.backups/."""
     backups_base = root_abs / ".backups"
     if backups_base.exists() and not backups_base.is_dir():
         raise BackupWriteError(f"Cannot create backup directory because a file exists at: '{backups_base}'")
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    existing_max = ""
+    if backups_base.is_dir():
+        names = [p.name for p in backups_base.iterdir() if p.is_dir()]
+        if names:
+            existing_max = max(names)
+
     candidate = backups_base / stamp
-    if not candidate.exists():
+    if (not candidate.exists()) and (stamp > existing_max):
         return candidate
 
+    base_stamp = max(stamp, existing_max[:22])
     seq = 1
     while True:
-        candidate = backups_base / f"{stamp}-{seq:02d}"
-        if not candidate.exists():
+        name = f"{base_stamp}-{seq:03d}"
+        candidate = backups_base / name
+        if (not candidate.exists()) and (name > existing_max):
             return candidate
         seq += 1
+
+
+def prune_old_backups(root_abs: Path, max_backups: int) -> None:
+    """Keep at most max_backups newest snapshot directories under <root_abs>/.backups/."""
+    if max_backups <= 0:
+        return
+    backups_base = root_abs / ".backups"
+    if not backups_base.is_dir():
+        return
+    snapshots = sorted([p for p in backups_base.iterdir() if p.is_dir()], key=lambda p: p.name)
+    excess = len(snapshots) - max_backups
+    for old_dir in snapshots[: max(0, excess)]:
+        shutil.rmtree(str(old_dir), ignore_errors=True)
 
 
 def safe_write_utf8_file(
@@ -67,6 +89,7 @@ def safe_write_utf8_file(
     rel_posix: str,
     content: str,
     max_write_bytes: int = 1048576,
+    max_backups: int = 50,
 ) -> WriteResult:
     """Safely write UTF-8 (no BOM) text with mandatory verified backup on overwrite."""
     if not rel_posix or rel_posix.startswith("/") or ".." in rel_posix.split("/"):
@@ -132,6 +155,9 @@ def safe_write_utf8_file(
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise BackupWriteError(f"Atomic write failed for '{rel_posix}': {exc}") from exc
+
+    if backed_up:
+        prune_old_backups(root_abs, max_backups)
 
     return WriteResult(
         abs_path=target_abs,

@@ -1,17 +1,27 @@
-"""Local zero-dependency HTML authorization page (/login) with CSRF, scrypt, TOTP, and lockout."""
+"""Local zero-dependency HTML authorization page (/login) with CSRF, scrypt, TOTP replay guard, and lockout.
+
+Hardening:
+- Removes `form-action 'self'` from CSP so Chromium allows post-auth 302 redirects to Google's callback URL (M1).
+- Displays full `redirect_uri` and `client_id` so the owner can verify the binding request (H5).
+- Uses `request.client.host` (never raw spoofable X-Forwarded-For) and avoids global owner lockout DoS (H6).
+- Enforces max POST body size (8 KiB), runs scrypt off the event loop, and blocks TOTP code replay.
+"""
 
 from __future__ import annotations
 
 import hmac
 import html
-from urllib.parse import urlparse
+from urllib.parse import parse_qs
 
+import anyio
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from remote_mcp.auth.provider import LocalOAuthProvider
 from remote_mcp.auth.store import PendingAuthRequest
-from remote_mcp.config import verify_password, verify_totp
+from remote_mcp.config import verify_password, verify_totp_step
+
+MAX_LOGIN_FORM_BYTES = 8192
 
 SECURITY_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -19,14 +29,14 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    # Omit form-action so Chrome permits 302 redirect from POST /login to Google's OAuth callback URL
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
 }
 
 
 def _client_bucket(request: Request) -> str:
-    """Derive a rate-limit bucket key (combines global guard with forwarded IP)."""
-    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    peer = forwarded or (request.client.host if request.client else "unknown")
+    """Use transport peer IP (after uvicorn trusted proxy handling); never trust raw spoofed headers."""
+    peer = request.client.host if request.client and request.client.host else "unknown"
     return f"ip:{peer}"
 
 
@@ -37,7 +47,8 @@ def _render_login_html(
     error_message: str = "",
 ) -> str:
     client_name = html.escape(pending.client_name)
-    redirect_host = html.escape(urlparse(pending.redirect_uri).netloc or pending.redirect_uri)
+    client_id = html.escape(pending.client_id)
+    full_redirect_uri = html.escape(pending.redirect_uri)
     scopes_text = html.escape(", ".join(pending.scopes))
     req_id = html.escape(pending.request_id)
     csrf = html.escape(pending.csrf_token)
@@ -70,17 +81,22 @@ def _render_login_html(
       align-items: center; justify-content: center; padding: 16px;
     }}
     .card {{
-      width: 100%; max-width: 420px; background: #1e293b; border: 1px solid #334155;
+      width: 100%; max-width: 460px; background: #1e293b; border: 1px solid #334155;
       border-radius: 14px; padding: 24px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
     }}
     h1 {{ margin: 0 0 8px; font-size: 20px; color: #f8fafc; }}
-    p.sub {{ margin: 0 0 18px; font-size: 13px; color: #94a3b8; line-height: 1.5; }}
+    p.sub {{ margin: 0 0 14px; font-size: 13px; color: #94a3b8; line-height: 1.5; }}
+    .warn {{
+      background: #422006; border: 1px solid #d97706; color: #fde68a;
+      border-radius: 8px; padding: 10px 12px; font-size: 12px; margin-bottom: 14px; line-height: 1.5;
+    }}
     .meta {{
       background: #0f172a; border: 1px solid #334155; border-radius: 10px;
-      padding: 12px; font-size: 13px; margin-bottom: 18px;
+      padding: 12px; font-size: 12px; margin-bottom: 16px;
     }}
-    .meta div {{ margin: 4px 0; word-break: break-all; }}
+    .meta div {{ margin: 6px 0; word-break: break-all; }}
     .meta span {{ color: #94a3b8; }}
+    .meta code {{ color: #93c5fd; font-family: ui-monospace, Consolas, monospace; }}
     label {{ display: block; font-size: 13px; margin: 12px 0 6px; color: #cbd5e1; }}
     input[type="password"], input[type="text"] {{
       width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px;
@@ -102,10 +118,12 @@ def _render_login_html(
 <body>
   <main class="card">
     <h1>远程电脑 MCP 授权确认</h1>
-    <p class="sub">请确认这是你本人在 Gemini 客户端发起的绑定请求，输入本机主密码后批准访问。</p>
+    <p class="sub">仅批准你本人刚刚在 Gemini 连接器设置页中主动发起的绑定请求。</p>
+    <div class="warn">安全核对：请确认下方完整回调地址与 Client ID 属于你自己的连接器；如果不是你本人刚刚点开的，请立即点击“拒绝”。</div>
     <section class="meta">
-      <div><span>客户端：</span>{client_name}</div>
-      <div><span>回调域名：</span>{redirect_host}</div>
+      <div><span>客户端名称：</span>{client_name}</div>
+      <div><span>Client ID：</span><code>{client_id}</code></div>
+      <div><span>完整回调地址：</span><code>{full_redirect_uri}</code></div>
       <div><span>权限范围：</span>{scopes_text}</div>
     </section>
     {error_block}
@@ -162,13 +180,17 @@ def build_login_handlers(provider: LocalOAuthProvider):
                 headers=SECURITY_HEADERS,
             )
 
-        # POST /login
-        form = await request.form()
-        req_id = str(form.get("req", "")).strip()
-        csrf_submitted = str(form.get("csrf_token", "")).strip()
-        decision = str(form.get("decision", "approve")).strip().lower()
-        password = str(form.get("password", ""))
-        totp_code = str(form.get("totp_code", ""))
+        # POST /login with strict body size limit
+        raw_body = await request.body()
+        if len(raw_body) > MAX_LOGIN_FORM_BYTES:
+            return _render_error_page("请求体过大", "表单内容超过安全限制。", status_code=413)
+
+        parsed_form = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
+        req_id = (parsed_form.get("req", [""])[0]).strip()
+        csrf_submitted = (parsed_form.get("csrf_token", [""])[0]).strip()
+        decision = (parsed_form.get("decision", ["approve"])[0]).strip().lower()
+        password = parsed_form.get("password", [""])[0]
+        totp_code = parsed_form.get("totp_code", [""])[0]
 
         pending = store.get_pending_auth(req_id)
         if pending is None:
@@ -188,10 +210,9 @@ def build_login_handlers(provider: LocalOAuthProvider):
             redirect_url = provider.deny_pending_request(req_id)
             return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
 
-        # Brute-force lockout check (both per-IP and global bucket)
+        # Per-client-IP brute-force lockout (no global bucket so external attackers cannot lock out the owner)
         ip_bucket = _client_bucket(request)
-        global_bucket = "global"
-        lock_rem = max(store.get_lockout_remaining(ip_bucket), store.get_lockout_remaining(global_bucket))
+        lock_rem = store.get_lockout_remaining(ip_bucket)
         if lock_rem > 0:
             audit.record(
                 event_type="security_block",
@@ -204,14 +225,27 @@ def build_login_handlers(provider: LocalOAuthProvider):
                 _render_login_html(
                     pending,
                     totp_enabled=auth_cfg.totp_enabled,
-                    error_message=f"密码错误次数过多，已锁定登录。请在 {lock_rem} 秒后重试。",
+                    error_message=f"认证错误次数过多，已锁定当前来源。请在 {lock_rem} 秒后重试。",
                 ),
                 status_code=429,
                 headers=SECURITY_HEADERS,
             )
 
-        pw_ok = verify_password(password, auth_cfg.password_hash)
-        totp_ok = (not auth_cfg.totp_enabled) or verify_totp(auth_cfg.totp_secret, totp_code)
+        # Run CPU/memory-hard scrypt off the asyncio event loop
+        pw_ok = await anyio.to_thread.run_sync(verify_password, password, auth_cfg.password_hash)
+
+        totp_ok = True
+        totp_replayed = False
+        matched_step: int | None = None
+        if auth_cfg.totp_enabled:
+            matched_step = verify_totp_step(auth_cfg.totp_secret, totp_code)
+            if matched_step is None:
+                totp_ok = False
+            elif pw_ok:
+                # Only consume step when password also matches
+                if not store.try_consume_totp_step(matched_step):
+                    totp_ok = False
+                    totp_replayed = True
 
         if not (pw_ok and totp_ok):
             ip_fails, ip_lock = store.record_login_failure(
@@ -219,22 +253,25 @@ def build_login_handlers(provider: LocalOAuthProvider):
                 max_failures=auth_cfg.max_login_failures,
                 lockout_seconds=auth_cfg.lockout_seconds,
             )
-            _, global_lock = store.record_login_failure(
-                global_bucket,
-                max_failures=auth_cfg.max_login_failures * 2,
-                lockout_seconds=auth_cfg.lockout_seconds,
-            )
             audit.record(
                 event_type="security_block",
                 action="login_failed",
                 status="denied",
                 client_id=pending.client_id,
-                detail={"bucket": ip_bucket, "failures": ip_fails, "pw_ok": pw_ok, "totp_ok": totp_ok},
+                detail={
+                    "bucket": ip_bucket,
+                    "failures": ip_fails,
+                    "pw_ok": pw_ok,
+                    "totp_ok": totp_ok,
+                    "totp_replayed": totp_replayed,
+                },
             )
-            active_lock = max(ip_lock, global_lock)
-            if active_lock > 0:
-                msg = f"认证失败次数达到上限，已锁定 {active_lock} 秒。"
+            if ip_lock > 0:
+                msg = f"认证失败次数达到上限，已锁定 {ip_lock} 秒。"
                 code = 429
+            elif totp_replayed:
+                msg = "该 6 位动态验证码已被使用，请等待下一组新验证码再试。"
+                code = 403
             else:
                 left = max(0, auth_cfg.max_login_failures - ip_fails)
                 msg = f"主密码或动态验证码不正确（还可尝试 {left} 次）。"
@@ -245,9 +282,8 @@ def build_login_handlers(provider: LocalOAuthProvider):
                 headers=SECURITY_HEADERS,
             )
 
-        # Success: clear failure counters and issue authorization code
+        # Success: clear failure counter and issue authorization code
         store.clear_login_failures(ip_bucket)
-        store.clear_login_failures(global_bucket)
         redirect_url = provider.approve_pending_request(req_id)
         return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
 

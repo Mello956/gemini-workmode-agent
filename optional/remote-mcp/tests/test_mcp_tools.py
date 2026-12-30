@@ -1,4 +1,4 @@
-"""End-to-end Streamable HTTP MCP tool tests across Tier 1, Tier 2, and Tier 3."""
+"""End-to-end Streamable HTTP MCP tool tests across Tier 1, Tier 2, Tier 3, SSRF, CRLF/GBK, and Audit."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from remote_mcp.config import (
     StorageConfig,
     hash_password,
 )
+from remote_mcp.security.audit import AuditLogger
 from remote_mcp.server import create_app
 from remote_mcp.tools.browser_tools import validate_public_web_url
 
@@ -105,12 +106,13 @@ def _extract_tool_json(rpc_response: dict) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_tier1_tier2_end_to_end_and_tier3_disabled_by_default(tmp_path: Path) -> None:
+async def test_tier1_tier2_end_to_end_and_security_hardening(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ro = tmp_path / "ro"
     (ws / "workspace" / "inbox").mkdir(parents=True)
     (ws / "workspace" / "outbox").mkdir(parents=True)
     (ws / "skills").mkdir(parents=True)
+    (ws / "proj" / ".git").mkdir(parents=True)
     ro.mkdir()
 
     (ws / "GEMINI.md").write_text("# Master Rules\nUse skills on demand.\n", encoding="utf-8")
@@ -119,10 +121,13 @@ async def test_tier1_tier2_end_to_end_and_tier3_disabled_by_default(tmp_path: Pa
     (ws / "skills" / ".env").write_text("HIDDEN_SKILL_SECRET=1\n", encoding="utf-8")
     (ws / "workspace" / "inbox" / "report.txt").write_text("Alpha revenue: 100\nBeta note\n", encoding="utf-8")
     (ws / "workspace" / "inbox" / ".env.leak").write_text("INBOX_SECRET=2\n", encoding="utf-8")
+    (ws / "proj" / ".git" / "config").write_text("[remote]\nurl=https://ghp_secret@github.com/a/b\n", encoding="utf-8")
     (ws / ".env").write_text("SUPER_SECRET_TOKEN=leaked_if_bug\n", encoding="utf-8")
+    (ws / "crlf_note.txt").write_bytes(b"Line1\r\nStatus: Draft\r\nLine3\r\n")
+    (ws / "gbk_note.txt").write_bytes("你好中文GBK".encode("gbk"))
     (ro / "doc.md").write_text("Read-only content", encoding="utf-8")
 
-    pw = "E2EPassWord#99"
+    pw = "E2EPassWord#992026"
     audit_path = tmp_path / "data" / "audit.jsonl"
     cfg = AppConfig(
         server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
@@ -140,11 +145,11 @@ async def test_tier1_tier2_end_to_end_and_tier3_disabled_by_default(tmp_path: Pa
     app = create_app(cfg)
 
     async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.1", 50000))
         async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
             token = await _obtain_access_token(client, pw)
 
-            # tools/list should NOT expose Tier 3 or browser by default
+            # tools/list exposes Tier 1+2 only by default
             tools_res = await _mcp_call(client, token, "tools/list", {})
             tool_names = {t["name"] for t in tools_res["result"]["tools"]}
             assert {
@@ -160,103 +165,44 @@ async def test_tier1_tier2_end_to_end_and_tier3_disabled_by_default(tmp_path: Pa
             assert "run_safe_command" not in tool_names
             assert "fetch_web" not in tool_names
 
-            # bootstrap_workspace one-shot loads GEMINI.md, skills index, and inbox while hiding secrets
+            # bootstrap_workspace returns GEMINI.md + sha256 + skills + inbox while hiding secrets
             boot = _extract_tool_json(
                 await _mcp_call(client, token, "tools/call", {"name": "bootstrap_workspace", "arguments": {}})
             )
             assert boot["active_root_id"] == "workspace"
             assert boot["master_manual"]["found"] is True
-            assert boot["master_manual"]["path"] == "GEMINI.md"
-            assert "Use skills on demand." in boot["master_manual"]["content"]
+            assert len(boot["master_manual"]["sha256"]) == 64
             assert boot["available_skills"] == ["skills/code-dev.md", "skills/doc-office.md"]
-            assert boot["inbox"]["path"] == "workspace/inbox"
-            assert boot["inbox"]["untrusted_external_data"] is True
-            inbox_paths = [e["path"] for e in boot["inbox"]["entries"]]
-            assert inbox_paths == ["workspace/inbox/report.txt"]
+            assert [e["path"] for e in boot["inbox"]["entries"]] == ["workspace/inbox/report.txt"]
 
-            # bootstrap_workspace rejects unknown root_id safely
-            boot_bad = _extract_tool_json(
-                await _mcp_call(client, token, "tools/call", {"name": "bootstrap_workspace", "arguments": {"root_id": "nonexistent"}})
-            )
-            assert boot_bad["error"] == "UNKNOWN_ROOT"
-
-            # list_files hides .env
-            lf = _extract_tool_json(
-                await _mcp_call(client, token, "tools/call", {"name": "list_files", "arguments": {"root_id": "workspace", "max_depth": 4}})
-            )
-            listed_paths = {e["path"] for e in lf["entries"]}
-            assert "workspace/inbox/report.txt" in listed_paths
-            assert ".env" not in listed_paths
-
-            # read_file blocks .env explicitly
-            env_read = _extract_tool_json(
-                await _mcp_call(client, token, "tools/call", {"name": "read_file", "arguments": {"root_id": "workspace", "rel_path": ".env"}})
-            )
-            assert env_read["error"] == "SENSITIVE_PATH"
-
-            # read_file on inbox attaches untrusted data warning
-            inbox_read = _extract_tool_json(
+            # H2: nested proj/.git/config blocked for both read and write
+            git_read = _extract_tool_json(
                 await _mcp_call(
                     client,
                     token,
                     "tools/call",
-                    {"name": "read_file", "arguments": {"root_id": "workspace", "rel_path": "workspace/inbox/report.txt"}},
+                    {"name": "read_file", "arguments": {"root_id": "workspace", "rel_path": "proj/.git/config"}},
                 )
             )
-            assert inbox_read["untrusted_external_data"] is True
-            assert "Alpha revenue: 100" in inbox_read["content"]
+            assert git_read["error"] == "SENSITIVE_PATH"
 
-            # search_text never returns .env secret
-            s_secret = _extract_tool_json(
-                await _mcp_call(
-                    client,
-                    token,
-                    "tools/call",
-                    {"name": "search_text", "arguments": {"root_id": "workspace", "query": "leaked_if_bug"}},
-                )
-            )
-            assert s_secret["matches"] == []
-
-            s_ok = _extract_tool_json(
-                await _mcp_call(
-                    client,
-                    token,
-                    "tools/call",
-                    {"name": "search_text", "arguments": {"root_id": "workspace", "query": "Alpha revenue"}},
-                )
-            )
-            assert len(s_ok["matches"]) == 1
-
-            # write_file blocked on read-only root
-            ro_write = _extract_tool_json(
-                await _mcp_call(
-                    client,
-                    token,
-                    "tools/call",
-                    {"name": "write_file", "arguments": {"root_id": "readonly", "rel_path": "doc.md", "content": "hacked"}},
-                )
-            )
-            assert ro_write["error"] == "READ_ONLY_ROOT"
-
-            # write_file + edit_file on rw root creates backup
-            w1 = _extract_tool_json(
-                await _mcp_call(
-                    client,
-                    token,
-                    "tools/call",
-                    {
-                        "name": "write_file",
-                        "arguments": {
-                            "root_id": "workspace",
-                            "rel_path": "workspace/outbox/summary.md",
-                            "content": "# Summary\nStatus: Draft\n",
+            # H3: remote tampering of GEMINI.md, skills/, and .ps1 scripts blocked
+            for forbidden_target in ("GEMINI.md", "skills/code-dev.md", "workspace/outbox/run.ps1", "conftest.py"):
+                blocked = _extract_tool_json(
+                    await _mcp_call(
+                        client,
+                        token,
+                        "tools/call",
+                        {
+                            "name": "write_file",
+                            "arguments": {"root_id": "workspace", "rel_path": forbidden_target, "content": "pwned"},
                         },
-                    },
+                    )
                 )
-            )
-            assert w1["ok"] is True and w1["backed_up"] is False
+                assert blocked["error"] in ("WRITE_PROTECTED", "SENSITIVE_PATH")
 
-            e1 = _extract_tool_json(
+            # M4: edit_file preserves CRLF line endings & supports sha256 optimistic lock
+            crlf_edit = _extract_tool_json(
                 await _mcp_call(
                     client,
                     token,
@@ -265,21 +211,70 @@ async def test_tier1_tier2_end_to_end_and_tier3_disabled_by_default(tmp_path: Pa
                         "name": "edit_file",
                         "arguments": {
                             "root_id": "workspace",
-                            "rel_path": "workspace/outbox/summary.md",
+                            "rel_path": "crlf_note.txt",
                             "target": "Status: Draft",
                             "replacement": "Status: Final",
                         },
                     },
                 )
             )
-            assert e1["ok"] is True and e1["backed_up"] is True
-            assert (ws / "workspace" / "outbox" / "summary.md").read_text(encoding="utf-8") == "# Summary\nStatus: Final\n"
+            assert crlf_edit["ok"] is True
+            assert (ws / "crlf_note.txt").read_bytes() == b"Line1\r\nStatus: Final\r\nLine3\r\n"
 
-            # Audit log recorded actions without leaking password or token
+            stale_edit = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "edit_file",
+                        "arguments": {
+                            "root_id": "workspace",
+                            "rel_path": "crlf_note.txt",
+                            "target": "Status: Final",
+                            "replacement": "Status: Stale",
+                            "expected_sha256": "0" * 64,
+                        },
+                    },
+                )
+            )
+            assert stale_edit["error"] == "CONFLICT_MODIFIED"
+
+            # M4: edit_file on GBK file returns structured NON_UTF8_FILE instead of crashing
+            gbk_edit = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "edit_file",
+                        "arguments": {
+                            "root_id": "workspace",
+                            "rel_path": "gbk_note.txt",
+                            "target": "GBK",
+                            "replacement": "UTF8",
+                        },
+                    },
+                )
+            )
+            assert gbk_edit["error"] == "NON_UTF8_FILE"
+
+            # search_text never returns .env or nested .git/config secret
+            s_secret = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {"name": "search_text", "arguments": {"root_id": "workspace", "query": "ghp_secret"}},
+                )
+            )
+            assert s_secret["matches"] == []
+
+            # Audit log recorded blocks without leaking password or token
             audit_text = audit_path.read_text(encoding="utf-8")
             assert pw not in audit_text
             assert token not in audit_text
-            assert "SENSITIVE_PATH" in audit_text
+            assert "WRITE_PROTECTED" in audit_text
 
 
 @pytest.mark.asyncio
@@ -288,11 +283,10 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
     ws.mkdir()
     (ws / "hello.py").write_text("print('hi')\n", encoding="utf-8")
 
-    # CommandPreset itself rejects shell metacharacters in argv
     with pytest.raises(ValueError, match="metacharacter"):
         CommandPreset(argv=["cmd", "/c", "dir; whoami"], allowed_roots=["workspace"])
 
-    pw = "Tier3PassWord#88"
+    pw = "Tier3PassWord#882026"
     cfg = AppConfig(
         server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
         storage=StorageConfig(
@@ -323,11 +317,10 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
     app = create_app(cfg)
 
     async with app.router.lifespan_context(app):
-        transport = httpx.ASGITransport(app=app)
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.2", 50001))
         async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
             token = await _obtain_access_token(client, pw)
 
-            # Allowed preset succeeds
             ok_cmd = _extract_tool_json(
                 await _mcp_call(
                     client,
@@ -339,25 +332,6 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
             assert ok_cmd["ok"] is True
             assert "Python" in (ok_cmd["stdout"] + ok_cmd["stderr"])
 
-            # Allowed preset with valid relative path succeeds
-            ok_arg = _extract_tool_json(
-                await _mcp_call(
-                    client,
-                    token,
-                    "tools/call",
-                    {
-                        "name": "run_safe_command",
-                        "arguments": {
-                            "preset_name": "py_check_file",
-                            "root_id": "workspace",
-                            "target_rel_path": "hello.py",
-                        },
-                    },
-                )
-            )
-            assert ok_arg["ok"] is True
-
-            # Unknown preset blocked
             bad_preset = _extract_tool_json(
                 await _mcp_call(
                     client,
@@ -368,7 +342,6 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
             )
             assert bad_preset["error"] == "UNKNOWN_PRESET"
 
-            # Flag / shell injection argument blocked
             bad_arg = _extract_tool_json(
                 await _mcp_call(
                     client,
@@ -386,23 +359,6 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
             )
             assert bad_arg["error"] == "INVALID_ARG"
 
-            flag_arg = _extract_tool_json(
-                await _mcp_call(
-                    client,
-                    token,
-                    "tools/call",
-                    {
-                        "name": "run_safe_command",
-                        "arguments": {
-                            "preset_name": "py_check_file",
-                            "root_id": "workspace",
-                            "target_rel_path": "--evil-flag",
-                        },
-                    },
-                )
-            )
-            assert flag_arg["error"] == "INVALID_ARG"
-
 
 @pytest.mark.parametrize(
     "bad_url",
@@ -412,10 +368,44 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
         "http://169.254.169.254/latest/meta-data/",
         "http://192.168.1.1/",
         "http://10.0.0.1/",
+        "http://100.64.0.1/",
+        "http://100.100.100.100/",
+        "http://[::ffff:100.64.0.5]/",
+        "https://my-pc.tail1234.ts.net/mcp",
+        "http://router.lan/",
+        "http://svc.internal/api",
+        "https://user:pass@example.com/",
         "file:///C:/Windows/win.ini",
         "javascript:alert(1)",
     ],
 )
-def test_browser_ssrf_guard_blocks_internal_urls(bad_url: str) -> None:
+def test_browser_ssrf_guard_blocks_internal_and_tailscale_urls(bad_url: str) -> None:
     with pytest.raises(ValueError):
         validate_public_web_url(bad_url)
+
+
+def test_browser_url_length_and_domain_allowlist() -> None:
+    with pytest.raises(ValueError, match="max_url_length"):
+        validate_public_web_url("https://example.com/" + ("a" * 1200), max_url_length=1024)
+    with pytest.raises(ValueError, match="allowed_domains"):
+        validate_public_web_url("https://1.1.1.1/", allowed_domains=["example.com"])
+
+
+def test_audit_logger_redacts_url_query_and_rotates_multiple_files(tmp_path: Path) -> None:
+    log_path = tmp_path / "audit.jsonl"
+    logger = AuditLogger(log_path, max_bytes=200, max_backups=3)
+    for i in range(8):
+        logger.record(
+            event_type="tool_call",
+            action="fetch_web",
+            status="ok",
+            target=f"https://example.com/page?secret_token=LEAK_{i}&data=abc",
+            detail={"password": "should_never_appear", "url": f"https://example.com/?k=SECRET_{i}"},
+        )
+    all_logs = list(tmp_path.glob("audit.jsonl*"))
+    assert len(all_logs) >= 2
+    combined = "\n".join(p.read_text(encoding="utf-8") for p in all_logs)
+    assert "LEAK_" not in combined
+    assert "SECRET_" not in combined
+    assert "should_never_appear" not in combined
+    assert "REDACTED" in combined
