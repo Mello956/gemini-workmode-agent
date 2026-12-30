@@ -1,0 +1,86 @@
+"""Unit tests for V1.1-grade atomic backup-before-write invariants."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from remote_mcp.security.backup import BackupWriteError, safe_write_utf8_file
+
+
+def test_new_file_written_utf8_no_bom(tmp_path: Path) -> None:
+    target = tmp_path / "outbox" / "summary.md"
+    res = safe_write_utf8_file(
+        root_abs=tmp_path,
+        target_abs=target,
+        rel_posix="outbox/summary.md",
+        content="你好世界\nLine 2\n",
+    )
+    assert res.backed_up is False
+    assert res.backup_path is None
+    raw = target.read_bytes()
+    assert not raw.startswith(b"\xef\xbb\xbf")
+    assert raw.decode("utf-8") == "你好世界\nLine 2\n"
+
+
+def test_overwrite_creates_distinct_same_second_backups(tmp_path: Path) -> None:
+    target = tmp_path / "doc.md"
+    safe_write_utf8_file(root_abs=tmp_path, target_abs=target, rel_posix="doc.md", content="VERSION_1")
+
+    r1 = safe_write_utf8_file(root_abs=tmp_path, target_abs=target, rel_posix="doc.md", content="VERSION_2")
+    assert r1.backed_up is True and r1.backup_path is not None
+    assert r1.backup_path.read_text(encoding="utf-8") == "VERSION_1"
+
+    r2 = safe_write_utf8_file(root_abs=tmp_path, target_abs=target, rel_posix="doc.md", content="VERSION_3")
+    assert r2.backed_up is True and r2.backup_path is not None
+    assert r2.backup_path != r1.backup_path
+    assert r2.backup_path.read_text(encoding="utf-8") == "VERSION_2"
+    assert target.read_text(encoding="utf-8") == "VERSION_3"
+
+
+def test_backup_failure_blocks_overwrite_completely(tmp_path: Path) -> None:
+    target = tmp_path / "important.md"
+    target.write_text("KEEP_ORIGINAL_SAFE", encoding="utf-8")
+
+    # Place a regular file where .backups directory must be created
+    (tmp_path / ".backups").write_text("blocker", encoding="utf-8")
+
+    with pytest.raises(BackupWriteError):
+        safe_write_utf8_file(
+            root_abs=tmp_path,
+            target_abs=target,
+            rel_posix="important.md",
+            content="CORRUPTED_NEW",
+        )
+
+    assert target.read_text(encoding="utf-8") == "KEEP_ORIGINAL_SAFE"
+
+
+def test_refuses_to_overwrite_directory(tmp_path: Path) -> None:
+    folder = tmp_path / "my_dir"
+    folder.mkdir()
+    keep = folder / "keep.txt"
+    keep.write_text("STAY", encoding="utf-8")
+
+    with pytest.raises(BackupWriteError, match="is a directory"):
+        safe_write_utf8_file(
+            root_abs=tmp_path,
+            target_abs=folder,
+            rel_posix="my_dir",
+            content="nope",
+        )
+    assert keep.read_text(encoding="utf-8") == "STAY"
+
+
+def test_max_write_bytes_enforced(tmp_path: Path) -> None:
+    target = tmp_path / "big.txt"
+    with pytest.raises(BackupWriteError, match="max_write_bytes"):
+        safe_write_utf8_file(
+            root_abs=tmp_path,
+            target_abs=target,
+            rel_posix="big.txt",
+            content="x" * 2048,
+            max_write_bytes=1024,
+        )
+    assert not target.exists()

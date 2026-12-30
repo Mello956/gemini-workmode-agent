@@ -1,0 +1,92 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "public_base_url": "https://your-pc.your-tailnet.ts.net",
+    "mcp_path": "/mcp",
+    "allowed_hosts": [
+      "127.0.0.1",
+      "localhost",
+      "your-pc.your-tailnet.ts.net"
+    ]
+  },
+  "storage": {
+    "data_dir": "%LOCALAPPDATA%\\gemini-workmode-remote",
+    "audit_log_path": "%LOCALAPPDATA%\\gemini-workmode-remote\\audit.jsonl",
+    "auth_db_path": "%LOCALAPPDATA%\\gemini-workmode-remote\\oauth.db"
+  },
+  "auth": {
+    "password_hash": "",
+    "totp_enabled": false,
+    "totp_secret": "",
+    "access_token_ttl_seconds": 3600,
+    "refresh_token_ttl_seconds": 2592000,
+    "auth_code_ttl_seconds": 300,
+    "max_login_failures": 5,
+    "lockout_seconds": 900,
+    "allow_dynamic_registration": true,
+    "max_registered_clients": 50,
+    "allowed_redirect_uri_prefixes": [
+      "https://oauth-redirect.googleusercontent.com/r/",
+      "https://vertexaisearch.cloud.google.com/oauth-redirect"
+    ],
+    "static_clients": []
+  },
+  "roots": [
+    {
+      "id": "workspace",
+      "path": "D:\\_AI-Workspace",
+      "mode": "rw",
+      "description": "Default fake-agent workspace (inbox/outbox/skills)"
+    }
+  ],
+  "security": {
+    "max_read_bytes": 65536,
+    "max_search_results": 100,
+    "max_write_bytes": 1048576,
+    "extra_denied_globs": [],
+    "extra_denied_dir_names": []
+  },
+  "features": {
+    "enable_tier1_read": true,
+    "enable_tier2_write": true,
+    "enable_tier2_doc": true,
+    "enable_tier2_browser": false,
+    "enable_tier3_safe_cmd": false
+  },
+  "doc_tools": {
+    "default_output_root": "workspace",
+    "default_output_rel_dir": "workspace\\outbox",
+    "timeout_seconds": 60
+  },
+  "browser_tools": {
+    "workspace_root_id": "workspace",
+    "tmp_rel_dir": "workspace\\tmp-browser",
+    "timeout_seconds": 45,
+    "max_text_chars": 30000
+  },
+  "safe_commands": {
+    "timeout_seconds": 60,
+    "max_output_bytes": 32768,
+    "presets": {
+      "git_status": {
+        "argv": ["git", "status", "--short", "--branch"],
+        "allowed_roots": ["workspace"],
+        "allow_rel_path_arg": false,
+        "description": "Show concise git status"
+      },
+      "git_diff_stat": {
+        "argv": ["git", "diff", "--stat"],
+        "allowed_roots": ["workspace"],
+        "allow_rel_path_arg": false,
+        "description": "Show git diff summary"
+      },
+      "pytest_run": {
+        "argv": ["uv", "run", "pytest", "-q"],
+        "allowed_roots": ["workspace"],
+        "allow_rel_path_arg": true,
+        "description": "Run pytest test suite in target project"
+      }
+    }
+  }
+}

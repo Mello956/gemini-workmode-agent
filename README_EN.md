@@ -99,6 +99,16 @@ Open your Gemini client and press `Ctrl+V` in either place:
 
 ---
 
+## Optional Module 2: Remote Control from Gemini Web & Mobile App (V2.0 `optional/remote-mcp/`)
+
+Want to securely read/write files, search code, or convert documents on your home PC directly from the **Gemini Web App or Mobile App** (no Antigravity dependency, zero token extraction)? Enable the standalone optional module **[optional/remote-mcp/README.md](./optional/remote-mcp/README.md)**:
+
+- **Official Custom Connectors Ready**: Built-in **OAuth 2.1 + PKCE (`S256`) + RFC 9728 / DCR** and **Streamable HTTP MCP** compatible with `gemini.google.com/customize/connectors`.
+- **Code-Enforced Hard Guardrails**: Per-root `ro`/`rw` permissions, symlink & traversal prevention, unbypassable `.env*`/secret denylist, mandatory `.backups/` snapshots before overwrites, and opt-in preset-only Tier 3 commands (disabled by default).
+- **Windows Ops Toolkit**: Interactive/non-interactive setup wizard, silent logon autostart, redacted JSONL audit log, and `stop-remote.ps1 -StopTunnel` 1-second emergency kill switch (Tailscale Funnel & Cloudflare Tunnel ready).
+
+---
+
 ## Multi-Client Compatibility (Claude / ChatGPT / Generic Clients)
 
 While purpose-built to solve Gemini Desktop Work Mode's pain points, the workspace works seamlessly across other local-folder AI clients:

@@ -1,0 +1,1 @@
+先调用远程工作区连接器的 bootstrap_workspace，再严格按返回的 GEMINI.md 总控规范按需加载 skills/ 并调用所需工具直接完成我的任务。

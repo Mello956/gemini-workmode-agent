@@ -1,0 +1,134 @@
+"""Command-line entrypoint for gemini-workmode-agent V2.0 Remote MCP Server."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import shutil
+import sys
+from urllib.parse import quote
+
+import uvicorn
+
+from remote_mcp import __version__
+from remote_mcp.config import generate_totp_secret, hash_password, load_config
+from remote_mcp.server import create_app
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    if not config.auth.password_hash:
+        print(
+            "[ERROR] auth.password_hash is empty. Run setup-remote.ps1 or 'remote-mcp hash-password' first.",
+            file=sys.stderr,
+        )
+        return 2
+
+    if config.server.host not in ("127.0.0.1", "localhost", "::1") and not args.allow_non_loopback:
+        print(
+            f"[ERROR] Refusing to bind non-loopback host '{config.server.host}'. "
+            "Bind 127.0.0.1 behind Tailscale Funnel or Cloudflare Tunnel (or pass --allow-non-loopback).",
+            file=sys.stderr,
+        )
+        return 2
+
+    app = create_app(config)
+    uvicorn.run(
+        app,
+        host=config.server.host,
+        port=config.server.port,
+        proxy_headers=True,
+        forwarded_allow_ips="127.0.0.1,::1",
+        log_level=args.log_level,
+    )
+    return 0
+
+
+def _cmd_hash_password(args: argparse.Namespace) -> int:
+    if args.stdin:
+        raw = sys.stdin.read().strip("\r\n")
+    else:
+        raw = getpass.getpass("Enter master password (min 8 chars): ")
+        confirm = getpass.getpass("Confirm master password: ")
+        if raw != confirm:
+            print("[ERROR] Passwords do not match.", file=sys.stderr)
+            return 1
+    try:
+        hashed = hash_password(raw)
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    print(hashed)
+    return 0
+
+
+def _cmd_init_totp(args: argparse.Namespace) -> int:
+    secret = generate_totp_secret()
+    account = quote(args.account)
+    issuer = quote("GeminiWorkModeRemoteMCP")
+    uri = f"otpauth://totp/{issuer}:{account}?secret={secret}&issuer={issuer}&digits=6&period=30"
+    print(json.dumps({"totp_secret": secret, "otpauth_uri": uri}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_check_config(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    detected_cli = {
+        name: bool(shutil.which(name))
+        for name in ("rg", "pdftotext", "pandoc", "soffice", "ego-browser", "tailscale", "cloudflared")
+    }
+    report = {
+        "version": __version__,
+        "bind": f"{config.server.host}:{config.server.port}",
+        "public_mcp_url": config.server.resource_server_url,
+        "password_configured": bool(config.auth.password_hash),
+        "totp_enabled": config.auth.totp_enabled,
+        "roots": [
+            {
+                "id": r.id,
+                "path": str(r.resolved_path()),
+                "mode": r.mode,
+                "exists": r.resolved_path().is_dir(),
+            }
+            for r in config.roots
+        ],
+        "features": config.features.model_dump(),
+        "detected_cli": detected_cli,
+    }
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="remote-mcp",
+        description="gemini-workmode-agent V2.0 Remote Streamable HTTP MCP Server",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_serve = sub.add_parser("serve", help="Start the local Streamable HTTP MCP server")
+    p_serve.add_argument("--config", default=None, help="Path to config.json")
+    p_serve.add_argument("--log-level", default="info", choices=("debug", "info", "warning", "error"))
+    p_serve.add_argument("--allow-non-loopback", action="store_true", help="Allow binding non-loopback address")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_hash = sub.add_parser("hash-password", help="Generate scrypt hash for master password")
+    p_hash.add_argument("--stdin", action="store_true", help="Read password from stdin (for automation scripts)")
+    p_hash.set_defaults(func=_cmd_hash_password)
+
+    p_totp = sub.add_parser("init-totp", help="Generate a new TOTP secret and otpauth URI")
+    p_totp.add_argument("--account", default="owner", help="Account label for authenticator app")
+    p_totp.set_defaults(func=_cmd_init_totp)
+
+    p_check = sub.add_parser("check-config", help="Validate config.json and report local CLI capabilities")
+    p_check.add_argument("--config", default=None, help="Path to config.json")
+    p_check.set_defaults(func=_cmd_check_config)
+
+    parsed = parser.parse_args(argv)
+    return int(parsed.func(parsed))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

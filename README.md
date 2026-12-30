@@ -99,6 +99,16 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ---
 
+## 可选进阶 2：手机 / 网页端远程控制（V2.0 `optional/remote-mcp/`）
+
+如果你想在出门时用 **手机 Gemini App** 或公司电脑浏览器，直接安全地读写家里电脑上的 `_AI-Workspace`（不依赖 Antigravity、不提取 Token），可以启用本仓库内置的可选模块 **[optional/remote-mcp/README.md](./optional/remote-mcp/README.md)**：
+
+- **原生官方协议**：内置完整 **OAuth 2.1 + PKCE (`S256`) + RFC 9728 / DCR** 与 **Streamable HTTP MCP**，直接对接 `gemini.google.com/customize/connectors`；
+- **代码级硬安全边界**：白名单目录 `ro`/`rw` 分级、符号链接与路径穿越拦截、硬封死 `.env*`/密钥、覆写前强制 `.backups/` 备份、Tier 3 白名单预设命令默认关闭；
+- **Windows 省心运维**：自带一键初始化、开机静默自启、全量 `audit.jsonl` 审计日志与 `stop-remote.ps1 -StopTunnel` **1 秒物理急停**（同时支持 Tailscale Funnel 与 Cloudflare Tunnel）。
+
+---
+
 ## 跨客户端兼容（Claude / ChatGPT / 其他桌面客户端）
 
 本项目不仅适用于 Gemini 桌面客户端，同样兼容任何支持**连接本地目录**或挂载 **Filesystem MCP** 的桌面 AI 工具：

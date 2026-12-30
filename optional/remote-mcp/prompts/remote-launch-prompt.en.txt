@@ -1,0 +1,1 @@
+Call bootstrap_workspace from the remote workspace connector first, then strictly follow the returned GEMINI.md master rules to load skills/ and invoke tools on demand to complete my task.

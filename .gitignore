@@ -15,3 +15,16 @@ Desktop.ini
 _test_deploy/
 tmp/
 *.log
+
+# Python / V2.0 remote-mcp local artifacts & runtime state
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+optional/remote-mcp/config.json
+optional/remote-mcp/*.db
+optional/remote-mcp/*.db-shm
+optional/remote-mcp/*.db-wal
+optional/remote-mcp/*.jsonl
+optional/remote-mcp/*.pid

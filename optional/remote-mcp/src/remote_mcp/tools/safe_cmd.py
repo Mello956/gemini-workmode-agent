@@ -1,0 +1,222 @@
+"""Tier 3 controlled preset command runner (disabled by default; zero shell interpolation)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+
+from mcp.server.mcpserver import MCPServer
+
+from remote_mcp.config import AppConfig
+from remote_mcp.security.audit import AuditLogger
+from remote_mcp.security.path_guard import PathGuard, PathGuardError
+
+SENSITIVE_ENV_FRAGMENTS = (
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "API_KEY",
+    "PRIVATE_KEY",
+    "CREDENTIAL",
+    "COOKIE",
+    "AUTH",
+)
+
+DISALLOWED_ARG_CHARS = (";", "|", "&", "`", "$", ">", "<", "\x00", "\n", "\r")
+
+
+def _build_sanitized_env() -> dict[str, str]:
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        ku = k.upper()
+        if any(frag in ku for frag in SENSITIVE_ENV_FRAGMENTS):
+            continue
+        clean[k] = v
+    return clean
+
+
+def register_safe_command_tools(
+    mcp: MCPServer,
+    config: AppConfig,
+    guard: PathGuard,
+    audit: AuditLogger,
+) -> None:
+    """Register Tier 3 preset-only command execution tools (opt-in)."""
+
+    @mcp.tool()
+    def list_safe_commands() -> str:
+        """List all admin-approved command presets configured on the host machine."""
+        presets = [
+            {
+                "preset_name": name,
+                "argv_preview": preset.argv,
+                "allowed_roots": preset.allowed_roots,
+                "allow_rel_path_arg": preset.allow_rel_path_arg,
+                "description": preset.description,
+            }
+            for name, preset in config.safe_commands.presets.items()
+        ]
+        audit.record(event_type="tool_call", action="list_safe_commands", status="ok", detail={"count": len(presets)})
+        return json.dumps({"presets": presets}, ensure_ascii=False, indent=2)
+
+    @mcp.tool()
+    def run_safe_command(
+        preset_name: str,
+        root_id: str,
+        cwd_rel_path: str = "",
+        target_rel_path: str = "",
+    ) -> str:
+        """Execute a strictly whitelisted preset command inside an allowed root (no shell)."""
+        preset = config.safe_commands.presets.get(preset_name)
+        if preset is None:
+            audit.record(
+                event_type="security_block",
+                action="run_safe_command",
+                status="denied",
+                target=preset_name,
+                detail={"reason": "unknown_preset"},
+            )
+            return json.dumps(
+                {
+                    "error": "UNKNOWN_PRESET",
+                    "message": f"Preset '{preset_name}' is not in the approved allowlist.",
+                },
+                ensure_ascii=False,
+            )
+
+        if root_id not in preset.allowed_roots:
+            audit.record(
+                event_type="security_block",
+                action="run_safe_command",
+                status="denied",
+                target=f"{preset_name}@{root_id}",
+                detail={"reason": "root_not_allowed_for_preset"},
+            )
+            return json.dumps(
+                {
+                    "error": "ROOT_NOT_ALLOWED",
+                    "message": f"Preset '{preset_name}' is not permitted on root '{root_id}'.",
+                },
+                ensure_ascii=False,
+            )
+
+        try:
+            cwd_resolved = guard.resolve(
+                root_id,
+                cwd_rel_path,
+                require_write=False,
+                must_exist=True,
+                allow_dir=True,
+            )
+            if not cwd_resolved.abs_path.is_dir():
+                raise PathGuardError(f"Working directory '{cwd_rel_path}' is not a directory.", "NOT_A_DIRECTORY")
+        except PathGuardError as exc:
+            audit.record(
+                event_type="security_block",
+                action="run_safe_command",
+                status="denied",
+                target=f"{preset_name}@{root_id}:{cwd_rel_path}",
+                detail={"code": exc.code, "reason": exc.reason},
+            )
+            return json.dumps({"error": exc.code, "message": exc.reason}, ensure_ascii=False)
+
+        argv = list(preset.argv)
+        if target_rel_path.strip():
+            if not preset.allow_rel_path_arg:
+                return json.dumps(
+                    {
+                        "error": "ARG_NOT_ALLOWED",
+                        "message": f"Preset '{preset_name}' does not accept target_rel_path arguments.",
+                    },
+                    ensure_ascii=False,
+                )
+            raw_arg = target_rel_path.strip()
+            if raw_arg.startswith("-") or any(ch in raw_arg for ch in DISALLOWED_ARG_CHARS):
+                audit.record(
+                    event_type="security_block",
+                    action="run_safe_command",
+                    status="denied",
+                    target=f"{preset_name}:{raw_arg}",
+                    detail={"reason": "disallowed_arg_characters"},
+                )
+                return json.dumps(
+                    {"error": "INVALID_ARG", "message": "target_rel_path contains disallowed flag or shell characters."},
+                    ensure_ascii=False,
+                )
+            try:
+                arg_resolved = guard.resolve(
+                    root_id,
+                    raw_arg,
+                    require_write=False,
+                    must_exist=True,
+                    allow_dir=True,
+                )
+            except PathGuardError as exc:
+                audit.record(
+                    event_type="security_block",
+                    action="run_safe_command",
+                    status="denied",
+                    target=f"{preset_name}@{root_id}:{raw_arg}",
+                    detail={"code": exc.code, "reason": exc.reason},
+                )
+                return json.dumps({"error": exc.code, "message": exc.reason}, ensure_ascii=False)
+            argv.append(str(arg_resolved.abs_path))
+
+        timeout = config.safe_commands.timeout_seconds
+        max_bytes = config.safe_commands.max_output_bytes
+
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(cwd_resolved.abs_path),
+                shell=False,
+                env=_build_sanitized_env(),
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            audit.record(
+                event_type="tool_call",
+                action="run_safe_command",
+                status="error",
+                target=f"{preset_name}@{root_id}:{cwd_resolved.rel_posix or '.'}",
+                detail={"reason": "timeout", "timeout_seconds": timeout},
+            )
+            return json.dumps(
+                {"error": "TIMEOUT", "message": f"Preset '{preset_name}' timed out after {timeout}s."},
+                ensure_ascii=False,
+            )
+        except OSError as exc:
+            audit.record(
+                event_type="tool_call",
+                action="run_safe_command",
+                status="error",
+                target=f"{preset_name}@{root_id}:{cwd_resolved.rel_posix or '.'}",
+                detail={"error": str(exc)},
+            )
+            return json.dumps({"error": "EXEC_ERROR", "message": str(exc)}, ensure_ascii=False)
+
+        stdout_bytes = proc.stdout[:max_bytes]
+        stderr_bytes = proc.stderr[:max_bytes]
+        truncated = len(proc.stdout) > max_bytes or len(proc.stderr) > max_bytes
+
+        audit.record(
+            event_type="tool_call",
+            action="run_safe_command",
+            status="ok" if proc.returncode == 0 else "nonzero",
+            target=f"{preset_name}@{root_id}:{cwd_resolved.rel_posix or '.'}",
+            detail={"exit_code": proc.returncode, "truncated": truncated},
+        )
+        return json.dumps(
+            {
+                "ok": proc.returncode == 0,
+                "preset": preset_name,
+                "exit_code": proc.returncode,
+                "truncated": truncated,
+                "stdout": stdout_bytes.decode("utf-8", errors="replace"),
+                "stderr": stderr_bytes.decode("utf-8", errors="replace"),
+            },
+            ensure_ascii=False,
+        )
