@@ -15,7 +15,7 @@ If a user gives you this repository URL (or clones it for you) and asks you to *
   - Optional flags:
     - `-TargetPath "<path>"` — if the user asked for a custom workspace path (defaults to `D:\_AI-Workspace`, or `~\_AI-Workspace` if no `D:\`).
     - `-IncludeClaude` — if the user also uses Claude Desktop (`CLAUDE.md`).
-    - `-Force` — only when updating an existing installation (existing files in `workspace\inbox` and `workspace\outbox` are never deleted).
+    - `-Force` — only when updating an existing installation. Without `-Force`, `-NonInteractive` skips existing managed files (prints `[SKIP]`). When overwriting with `-Force`, old files are automatically backed up to `<TargetPath>\.backups\<yyyyMMdd-HHmmss>\` (and files in `workspace\inbox` / `workspace\outbox` are never touched).
 - **On macOS / Linux**:
   Follow the 3-step manual setup in `README.md` / `README_EN.md`: create `~/AI-Workspace/skills` and `~/AI-Workspace/workspace/{inbox,outbox,tmp-browser}`, copy `templates/AGENT_CORE.md.tpl` to `GEMINI.md` and `AGENTS.md`, copy `templates/skills/*.tpl` (excluding `browser-agent.md.tpl` if `ego-browser` is not installed), and replace `{{WORKSPACE_PATH}}`, `{{WORKSPACE_PATH_POSIX}}`, `{{DETECTED_TOOLS_SECTION}}`, and `{{BROWSER_SKILL_SECTION}}`.
 
