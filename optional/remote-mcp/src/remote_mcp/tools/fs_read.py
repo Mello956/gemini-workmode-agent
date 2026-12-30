@@ -140,7 +140,8 @@ def register_read_tools(
                         continue
                     rel_from_root = os.path.relpath(str(child), str(root_resolved.root_abs)).replace("\\", "/")
                     rel_parts = [p for p in rel_from_root.split("/") if p and p != "."]
-                    if guard.is_rel_denied(rel_parts, for_write=False):
+                    is_child_dir = child.is_dir()
+                    if guard.is_rel_denied(rel_parts, for_write=False, is_dir=is_child_dir):
                         continue
                     if child.is_file():
                         try:
@@ -148,7 +149,7 @@ def register_read_tools(
                         except OSError:
                             size = -1
                         inbox_files.append({"path": rel_from_root, "type": "file", "size_bytes": size})
-                    elif child.is_dir():
+                    elif is_child_dir:
                         inbox_files.append({"path": rel_from_root, "type": "dir"})
                 break
             except (PathGuardError, OSError):
@@ -235,7 +236,7 @@ def register_read_tools(
                     continue
                 rel_from_root = os.path.relpath(str(d_abs), str(target.root_abs)).replace("\\", "/")
                 rel_parts = [p for p in rel_from_root.split("/") if p and p != "."]
-                if guard.is_rel_denied(rel_parts, for_write=False):
+                if guard.is_rel_denied(rel_parts, for_write=False, is_dir=True):
                     continue
                 if len(entries) < max_entries:
                     entries.append({"path": rel_from_root, "type": "dir"})
@@ -513,6 +514,7 @@ def register_read_tools(
                         and not guard.is_rel_denied(
                             [p for p in os.path.relpath(str(cur_p / d), str(target.root_abs)).replace("\\", "/").split("/") if p and p != "."],
                             for_write=False,
+                            is_dir=True,
                         )
                     ]
                     for f in sorted(files):

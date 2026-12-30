@@ -28,10 +28,11 @@ function Assert-True([bool]$Cond, [string]$Msg) {
 try {
     New-Item -ItemType Directory -Force -Path $WsDir | Out-Null
     $env:REMOTE_MCP_SETUP_PASSWORD = "ScriptTestPassword#2026"
+    $RemoteCli = Join-Path $ModuleRoot "remote.ps1"
 
-    Write-Host "`n[1/4] Testing setup-remote.ps1 (-NonInteractive -SkipVenvSync)..." -ForegroundColor Cyan
-    & (Join-Path $ScriptsDir "setup-remote.ps1") -ConfigPath $ConfigPath -WorkspacePath $WsDir -Port $TestPort -SkipVenvSync -NonInteractive
-    Assert-True ($LASTEXITCODE -eq 0) "setup-remote.ps1 exited 0"
+    Write-Host "`n[1/4] Testing unified remote.ps1 setup (-NonInteractive -SkipVenvSync)..." -ForegroundColor Cyan
+    & $RemoteCli setup -ConfigPath $ConfigPath -WorkspacePath $WsDir -Port $TestPort -SkipVenvSync -NonInteractive
+    Assert-True ($LASTEXITCODE -eq 0) "remote.ps1 setup exited 0"
     Assert-True (Test-Path -LiteralPath $ConfigPath -PathType Leaf) "config.json was created"
 
     $cfgBytes = [System.IO.File]::ReadAllBytes($ConfigPath)
@@ -39,13 +40,15 @@ try {
     Assert-True (-not $hasBom) "config.json is UTF-8 without BOM"
 
     $cfgText = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8)
+    $cfgLines = ($cfgText -split "`r?`n").Count
+    Assert-True ($cfgLines -le 40) "lean config.json stays compact (<= 40 lines, got $cfgLines)"
     Assert-True (-not $cfgText.Contains("ScriptTestPassword#2026")) "plaintext password is NOT written to config.json"
     Assert-True ($cfgText.Contains("scrypt`$131072`$")) "OWASP scrypt N=2^17 hash is present in config.json"
     Assert-True (-not $cfgText.Contains("pytest_run")) "unsafe pytest_run preset is NOT in default config.json"
 
-    Write-Host "`n[2/4] Testing start-remote.ps1 and live /healthz probe..." -ForegroundColor Cyan
-    & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
-    Assert-True ($LASTEXITCODE -eq 0) "start-remote.ps1 exited 0"
+    Write-Host "`n[2/4] Testing remote.ps1 start, status, and live /healthz probe..." -ForegroundColor Cyan
+    & $RemoteCli start -ConfigPath $ConfigPath
+    Assert-True ($LASTEXITCODE -eq 0) "remote.ps1 start exited 0"
 
     $health = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/healthz" -Method Get -TimeoutSec 3
     Assert-True ($health.status -eq "ok") "Live /healthz returned status=ok"
@@ -53,19 +56,25 @@ try {
 
     $meta = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/.well-known/oauth-authorization-server" -Method Get -TimeoutSec 3
     Assert-True ($meta.code_challenge_methods_supported -contains "S256") "Live OAuth metadata advertises PKCE S256"
+    Assert-True (-not [string]::IsNullOrWhiteSpace($meta.registration_endpoint)) "DCR endpoint initially enabled before lock"
 
-    Write-Host "`n[3/4] Testing view-audit.ps1 & lock-registration CLI..." -ForegroundColor Cyan
-    Assert-True (Test-Path -LiteralPath $AuditPath -PathType Leaf) "audit.jsonl was created on startup"
-    $auditOut = (& (Join-Path $ScriptsDir "view-audit.ps1") -AuditLogPath $AuditPath -AsJson) | Out-String
-    Assert-True ($auditOut -match "server_initialized") "view-audit.ps1 returns startup audit record"
+    $statusOut = (& $RemoteCli status -ConfigPath $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $statusOut -match "RUNNING") "remote.ps1 status reports RUNNING"
 
-    $venvPy = Join-Path $ModuleRoot ".venv\Scripts\python.exe"
-    $lockOut = (& $venvPy -m remote_mcp.cli lock-registration --config $ConfigPath) | Out-String
-    Assert-True ($LASTEXITCODE -eq 0 -and $lockOut -match "LOCKED") "lock-registration disables DCR cleanly"
+    Write-Host "`n[3/4] Testing remote.ps1 logs & lock (auto-restart live apply)..." -ForegroundColor Cyan
+    Assert-True (Test-Path -LiteralPath $AuditPath -PathType Leaf) "audit.jsonl was created adjacent to lean config.json"
+    $auditOut = (& $RemoteCli logs -ConfigPath $ConfigPath -AsJson) | Out-String
+    Assert-True ($auditOut -match "server_initialized") "remote.ps1 logs returns startup audit record"
 
-    Write-Host "`n[4/4] Testing stop-remote.ps1 (-RevokeAllTokens 1-second emergency stop)..." -ForegroundColor Cyan
-    & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath -RevokeAllTokens
-    Assert-True ($LASTEXITCODE -eq 0) "stop-remote.ps1 exited 0"
+    $lockOut = (& $RemoteCli lock -ConfigPath $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $lockOut -match "LOCKED") "remote.ps1 lock disables DCR and auto-restarts"
+
+    $metaAfterLock = Invoke-RestMethod -Uri "http://127.0.0.1:$TestPort/.well-known/oauth-authorization-server" -Method Get -TimeoutSec 3
+    Assert-True ([string]::IsNullOrWhiteSpace($metaAfterLock.registration_endpoint)) "Live server immediately drops registration_endpoint after remote.ps1 lock"
+
+    Write-Host "`n[4/4] Testing remote.ps1 stop (-RevokeAllTokens 1-second emergency stop)..." -ForegroundColor Cyan
+    & $RemoteCli stop -ConfigPath $ConfigPath -RevokeAllTokens
+    Assert-True ($LASTEXITCODE -eq 0) "remote.ps1 stop exited 0"
 
     Start-Sleep -Milliseconds 400
     $stillUp = $false

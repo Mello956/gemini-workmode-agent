@@ -38,27 +38,27 @@ flowchart LR
 
 ### 上线前安全必做项
 - 公网暴露时**强烈建议开启 6 位 TOTP 动态验证码**；
-- 在 Gemini 网页端完成绑定后，立即执行 `.\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration` 并**重启服务**关闭动态客户端注册（重绑时可 `--unlock` 后重启）；
+- 在 Gemini 网页端完成绑定后，立即执行 `.\remote.ps1 lock` 一键关闭动态客户端注册（若服务在运行会自动平滑重启生效；重绑时运行 `.\remote.ps1 unlock`）；
 - 若开启 `fetch_web`（`enable_tier2_browser: true`），配置校验**强制要求**在 `browser_tools.allowed_domains` 填入至少一个允许域名；
 - 若开启 Tier 3 预设命令，切勿在可写（`rw`）目录上配置 `pytest`、`npm test` 等会执行仓库代码的预设。
 
 ---
 
-## 3 分钟快速上手（Windows）
+## 3 分钟快速上手（Windows，单入口 `remote.ps1`）
 
 ### 第 1 步：初始化环境与本机主密码
 
 在 `optional/remote-mcp` 目录下运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\setup-remote.ps1
+powershell -ExecutionPolicy Bypass -File .\remote.ps1 setup
 ```
 
 向导会帮你完成：
 1. 用 `uv sync` 创建独立 `.venv` 虚拟环境；
 2. 填写白名单工作区（默认 `D:\_AI-Workspace`）与你的公网 HTTPS 域名；
 3. 无回显设置本机主密码（只存 `scrypt` 哈希），可选生成 6 位 TOTP 动态验证码；
-4. 在 `%LOCALAPPDATA%\gemini-workmode-remote\config.json` 生成配置并自动校验。
+4. 在 `%LOCALAPPDATA%\gemini-workmode-remote\config.json` 生成极简配置（所有底层限流/TTL 安全默认值由代码自动托管）并校验。
 
 ---
 
@@ -66,10 +66,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\setup-remote.ps1
 
 ```powershell
 # 后台静默启动（推荐，不弹黑框）
-powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1
+powershell -ExecutionPolicy Bypass -File .\remote.ps1 start
 
 # 或前台运行方便调试看实时日志
-powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1 -Foreground
+powershell -ExecutionPolicy Bypass -File .\remote.ps1 start -Foreground
 ```
 
 验证本机存活（应返回 `{"status":"ok"}`）：
@@ -132,18 +132,20 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 
 ---
 
-## 日常运维命令速查
+## 日常运维命令速查（统一单脚本 `remote.ps1`）
 
 | 场景 | 命令 |
 | :--- | :--- |
-| **开机登录静默自启**（无黑框、无需管理员） | `powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1` |
-| **卸载开机自启** | `powershell -ExecutionPolicy Bypass -File .\scripts\install-autostart.ps1 -Uninstall` |
-| **1 秒物理急停**（停服务 + 吊销令牌 + 关隧道） | `powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel -RevokeAllTokens` |
-| **绑定完成后关闭公网动态注册（推荐）** | `.\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration` |
-| **紧急吊销全部已授权设备令牌** | `.\.venv\Scripts\python.exe -m remote_mcp.cli revoke-all` |
-| **查看最近 30 条远程操作审计日志** | `powershell -ExecutionPolicy Bypass -File .\scripts\view-audit.ps1` |
-| **只看被拦截的安全事件** | `powershell -ExecutionPolicy Bypass -File .\scripts\view-audit.ps1 -BlockedOnly` |
-| **校验配置与本机 CLI 工具** | `.\.venv\Scripts\python.exe -m remote_mcp.cli check-config` |
+| **绑定完成后关闭公网动态注册（自动热重启生效）** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 lock` |
+| **重新打开动态注册（换设备重绑时用）** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 unlock` |
+| **查看服务存活状态与配置摘要** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 status` |
+| **查看最近 30 条远程操作审计日志** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 logs` |
+| **只看被拦截的安全事件** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 logs -BlockedOnly` |
+| **紧急吊销全部已授权设备令牌** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 revoke` |
+| **1 秒物理急停**（停服务 + 吊销令牌 + 关隧道） | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 stop -StopTunnel -RevokeAllTokens` |
+| **开机登录静默自启 / 卸载自启** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 autostart`（卸载加 `-Uninstall`） |
+
+> 原 `scripts\*.ps1` 子脚本仍完整保留向后兼容，`remote.ps1` 是对它们的统一轻量封装。
 
 ---
 

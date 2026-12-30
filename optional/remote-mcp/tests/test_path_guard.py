@@ -275,3 +275,47 @@ def test_symlink_escape_and_symlink_to_env_blocked(tmp_path: Path) -> None:
     with pytest.raises(PathGuardError) as exc2:
         guard.resolve("workspace", "harmless_alias.txt", must_exist=True)
     assert exc2.value.code == "SENSITIVE_PATH"
+
+
+def test_code_package_dirs_named_token_or_password_are_browsable_and_lean_config_loads(tmp_path: Path) -> None:
+    """Package directories like pkg/token/ or src/password/ remain browsable while secrets inside stay blocked."""
+    import json
+    from remote_mcp.config import load_config
+
+    guard, _, code, _ = _make_guard(tmp_path)
+    (code / "pkg" / "token").mkdir(parents=True)
+    (code / "pkg" / "token" / "jwt.go").write_text("package token\n", encoding="utf-8")
+    (code / "pkg" / "token" / "token.json").write_text('{"secret":1}', encoding="utf-8")
+
+    # Directory itself is allowed for list_files / search_text traversal
+    assert guard.is_rel_denied(["pkg", "token"], for_write=False, is_dir=True) is None
+    dir_res = guard.resolve("code", "pkg/token", require_write=False, must_exist=True, allow_dir=True)
+    assert dir_res.rel_posix == "pkg/token"
+
+    # Source file inside pkg/token/ is readable, config secret inside pkg/token/ is still blocked
+    assert guard.resolve("code", "pkg/token/jwt.go", require_write=False, must_exist=True).rel_posix == "pkg/token/jwt.go"
+    with pytest.raises(PathGuardError) as exc_info:
+        guard.resolve("code", "pkg/token/token.json", require_write=False, must_exist=True)
+    assert exc_info.value.code == "SENSITIVE_PATH"
+
+    # Lean config.json (without storage/security/doc_tools/safe_commands boilerplate) loads cleanly
+    cfg_dir = tmp_path / "lean_state"
+    ws_dir = tmp_path / "lean_ws"
+    cfg_dir.mkdir()
+    ws_dir.mkdir()
+    cfg_file = cfg_dir / "config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "server": {"port": 18799, "public_base_url": "http://127.0.0.1:18799"},
+                "auth": {"password_hash": "scrypt$131072$8$1$aaaa$bbbb"},
+                "roots": [{"id": "workspace", "path": str(ws_dir), "mode": "rw"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_config(cfg_file)
+    assert loaded.storage.resolved_data_dir() == cfg_dir.resolve()
+    assert loaded.storage.resolved_audit_log_path() == (cfg_dir / "audit.jsonl").resolve()
+    assert "git_status" in loaded.safe_commands.presets
+

@@ -254,43 +254,17 @@ if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
     Write-Host "  -> [BACKUP] Saved previous config to: $bakFile" -ForegroundColor DarkGray
 }
 
-$allowedHosts = @("127.0.0.1", "localhost")
-if ($allowedHosts -notcontains $publicHost) {
-    $allowedHosts += $publicHost
-}
-
 $cfgObj = [ordered]@{
     server = [ordered]@{
         host = "127.0.0.1"
         port = $Port
         public_base_url = $PublicBaseUrl
-        mcp_path = "/mcp"
-        allowed_hosts = $allowedHosts
-    }
-    storage = [ordered]@{
-        data_dir = $DataDir
-        audit_log_path = (Join-Path $DataDir "audit.jsonl")
-        auth_db_path = (Join-Path $DataDir "oauth.db")
     }
     auth = [ordered]@{
         password_hash = $passwordHash
         totp_enabled = [bool]$EnableTotp
         totp_secret = $totpSecret
-        access_token_ttl_seconds = 3600
-        refresh_token_ttl_seconds = 2592000
-        auth_code_ttl_seconds = 300
-        max_login_failures = 5
-        lockout_seconds = 900
         allow_dynamic_registration = $true
-        max_registered_clients = 20
-        dcr_unused_client_ttl_seconds = 1800
-        dcr_rate_limit_per_hour = 15
-        max_pending_auth = 100
-        allowed_redirect_uri_prefixes = @(
-            "https://oauth-redirect.googleusercontent.com/r/",
-            "https://vertexaisearch.cloud.google.com/oauth-redirect"
-        )
-        static_clients = @()
     }
     roots = @(
         [ordered]@{
@@ -298,18 +272,9 @@ $cfgObj = [ordered]@{
             path = $WorkspacePath
             mode = "rw"
             allow_code_write = $false
-            description = "Default fake-agent workspace (inbox/outbox/skills; manuals & code/scripts are write-protected)"
+            description = "Default fake-agent workspace (manuals & code/scripts are write-protected)"
         }
     )
-    security = [ordered]@{
-        max_read_bytes = 65536
-        max_search_results = 100
-        max_write_bytes = 1048576
-        max_backups_per_root = 50
-        write_rate_limit_per_minute = 60
-        extra_denied_globs = @()
-        extra_denied_dir_names = @()
-    }
     features = [ordered]@{
         enable_tier1_read = $true
         enable_tier2_write = $true
@@ -317,36 +282,10 @@ $cfgObj = [ordered]@{
         enable_tier2_browser = [bool]$EnableBrowser
         enable_tier3_safe_cmd = [bool]$EnableTier3SafeCmd
     }
-    doc_tools = [ordered]@{
-        default_output_root = "workspace"
-        default_output_rel_dir = "workspace\outbox"
-        timeout_seconds = 60
-    }
-    browser_tools = [ordered]@{
-        workspace_root_id = "workspace"
-        tmp_rel_dir = "workspace\tmp-browser"
-        timeout_seconds = 45
-        max_text_chars = 30000
-        max_url_length = 1024
+}
+if ($EnableBrowser) {
+    $cfgObj["browser_tools"] = [ordered]@{
         allowed_domains = $resolvedBrowserDomains
-    }
-    safe_commands = [ordered]@{
-        timeout_seconds = 60
-        max_output_bytes = 32768
-        presets = [ordered]@{
-            git_status = [ordered]@{
-                argv = @("git", "status", "--short", "--branch")
-                allowed_roots = @("workspace")
-                allow_rel_path_arg = $false
-                description = "Show concise git status (read-only)"
-            }
-            git_diff_stat = [ordered]@{
-                argv = @("git", "diff", "--stat")
-                allowed_roots = @("workspace")
-                allow_rel_path_arg = $false
-                description = "Show git diff summary (read-only)"
-            }
-        }
     }
 }
 
@@ -363,15 +302,12 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host "`n============================================================" -ForegroundColor DarkCyan
 Write-Host "  Remote MCP Setup Complete! Next steps:" -ForegroundColor Green
-Write-Host "  1. Start local server : powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1"
+Write-Host "  1. Start local server : .\remote.ps1 start"
 Write-Host "  2. Start HTTPS tunnel :"
 Write-Host "       - Tailscale  : tailscale funnel --bg $Port"
 Write-Host "       - Cloudflare : cloudflared tunnel run gemini-remote-mcp"
 Write-Host "  3. Bind in Gemini     : https://gemini.google.com/customize/connectors -> + Custom"
 Write-Host "       Server URL       : $PublicBaseUrl/mcp"
-Write-Host "  4. Lock DCR right after binding (RECOMMENDED, then restart server):"
-Write-Host "       .\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration"
-Write-Host "       powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1"
-Write-Host "       powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1"
-Write-Host "  5. Emergency stop     : powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel -RevokeAllTokens"
+Write-Host "  4. Lock DCR after bind: .\remote.ps1 lock   (auto-restarts running server)"
+Write-Host "  5. Emergency stop     : .\remote.ps1 stop -StopTunnel -RevokeAllTokens"
 Write-Host "============================================================`n" -ForegroundColor DarkCyan

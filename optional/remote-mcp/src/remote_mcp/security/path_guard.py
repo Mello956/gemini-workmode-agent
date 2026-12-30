@@ -353,6 +353,7 @@ class PathGuard:
         *,
         for_write: bool = False,
         allow_code_write: bool = False,
+        is_dir: bool = False,
     ) -> str | None:
         """Return denial reason string if rel_parts hits a sensitive or write-protected rule."""
         if not rel_parts:
@@ -379,19 +380,20 @@ class PathGuard:
                 if fnmatch.fnmatch(seg, pattern):
                     return f"Access to sensitive file/pattern '{seg}' (matched '{pattern}') is forbidden."
 
-        # 4. Broad secret keywords (R2-M1): allow ordinary source-code leaf filenames while blocking config/data
+        # 4. Broad secret keywords (R2-M1): allow ordinary source-code leaf filenames and package directories
+        #    (e.g. pkg/token/, src/password/) while still blocking individual config/data files inside them.
         leaf = lowered[-1]
-        leaf_ext = Path(leaf).suffix.lower()
-        for idx, seg in enumerate(lowered):
-            is_leaf = idx == len(lowered) - 1
-            if is_leaf and leaf_ext in SOURCE_CODE_EXTENSIONS:
-                continue
-            for pattern in BROAD_SECRET_GLOBS:
-                if fnmatch.fnmatch(seg, pattern):
-                    # If an intermediate directory name matches (e.g. secrets/foo.json), block unless leaf is source
-                    if (not is_leaf) and leaf_ext in SOURCE_CODE_EXTENSIONS:
-                        continue
-                    return f"Access to sensitive file/pattern '{seg}' (matched '{pattern}') is forbidden."
+        if not is_dir:
+            leaf_ext = Path(leaf).suffix.lower()
+            for idx, seg in enumerate(lowered):
+                is_leaf = idx == len(lowered) - 1
+                if is_leaf and leaf_ext in SOURCE_CODE_EXTENSIONS:
+                    continue
+                for pattern in BROAD_SECRET_GLOBS:
+                    if fnmatch.fnmatch(seg, pattern):
+                        if (not is_leaf) and leaf_ext in SOURCE_CODE_EXTENSIONS:
+                            continue
+                        return f"Access to sensitive file/pattern '{seg}' (matched '{pattern}') is forbidden."
 
         # 5. Write-only protections (R2-H4 & R2-L1)
         if for_write:
@@ -473,22 +475,23 @@ class PathGuard:
             raise PathGuardError(f"Root '{root_id}' is mounted read-only ('ro'); write operation denied.", "READ_ONLY_ROOT")
 
         parts = self._sanitize_rel_parts(rel_path)
+        candidate = real_root.joinpath(*parts) if parts else real_root
+        resolved_abs = self._assert_contained(real_root, candidate)
+        target_is_dir = allow_dir and resolved_abs.exists() and resolved_abs.is_dir()
 
         deny_reason = self.is_rel_denied(
             parts,
             for_write=require_write,
             allow_code_write=root_cfg.allow_code_write,
+            is_dir=target_is_dir,
         )
         if deny_reason:
             code = (
                 "WRITE_PROTECTED"
-                if (require_write and self.is_rel_denied(parts, for_write=False) is None)
+                if (require_write and self.is_rel_denied(parts, for_write=False, is_dir=target_is_dir) is None)
                 else "SENSITIVE_PATH"
             )
             raise PathGuardError(deny_reason, code)
-
-        candidate = real_root.joinpath(*parts) if parts else real_root
-        resolved_abs = self._assert_contained(real_root, candidate)
 
         rel_after = os.path.relpath(str(resolved_abs), str(real_root))
         if rel_after not in (".", ""):
@@ -499,11 +502,12 @@ class PathGuard:
                 after_parts,
                 for_write=require_write,
                 allow_code_write=root_cfg.allow_code_write,
+                is_dir=target_is_dir,
             )
             if deny_after:
                 code = (
                     "WRITE_PROTECTED"
-                    if (require_write and self.is_rel_denied(after_parts, for_write=False) is None)
+                    if (require_write and self.is_rel_denied(after_parts, for_write=False, is_dir=target_is_dir) is None)
                     else "SENSITIVE_PATH"
                 )
                 raise PathGuardError(deny_after, code)

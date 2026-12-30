@@ -352,10 +352,27 @@ class CommandPreset(BaseModel):
         return v
 
 
+def _default_safe_presets() -> dict[str, "CommandPreset"]:
+    return {
+        "git_status": CommandPreset(
+            argv=["git", "status", "--short", "--branch"],
+            allowed_roots=["workspace"],
+            allow_rel_path_arg=False,
+            description="Show concise git status (read-only)",
+        ),
+        "git_diff_stat": CommandPreset(
+            argv=["git", "diff", "--stat"],
+            allowed_roots=["workspace"],
+            allow_rel_path_arg=False,
+            description="Show git diff summary (read-only)",
+        ),
+    }
+
+
 class SafeCommandsConfig(BaseModel):
     timeout_seconds: int = Field(default=60, ge=5, le=300)
     max_output_bytes: int = Field(default=32768, ge=1024, le=262144)
-    presets: dict[str, CommandPreset] = Field(default_factory=dict)
+    presets: dict[str, CommandPreset] = Field(default_factory=_default_safe_presets)
 
 
 class AppConfig(BaseModel):
@@ -400,10 +417,28 @@ class AppConfig(BaseModel):
 
 
 def load_config(path: str | Path | None = None) -> AppConfig:
-    """Load and validate AppConfig from JSON file (UTF-8)."""
+    """Load and validate AppConfig from JSON file (UTF-8).
+
+    Supports lean config.json files: if `storage` paths are omitted, defaults them
+    adjacent to the loaded config.json directory so runtime files stay self-contained.
+    """
     raw_path = path or os.environ.get("REMOTE_MCP_CONFIG") or DEFAULT_CONFIG_PATH
     cfg_path = expand_win_path(str(raw_path))
     if not cfg_path.is_file():
         raise FileNotFoundError(f"Remote MCP config not found: {cfg_path}")
     data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if isinstance(data, dict):
+        cfg_dir = cfg_path.parent
+        storage_raw = data.get("storage")
+        if storage_raw is None:
+            data["storage"] = {
+                "data_dir": str(cfg_dir),
+                "audit_log_path": str(cfg_dir / "audit.jsonl"),
+                "auth_db_path": str(cfg_dir / "oauth.db"),
+            }
+        elif isinstance(storage_raw, dict):
+            base_dir = expand_win_path(str(storage_raw.get("data_dir") or cfg_dir))
+            storage_raw.setdefault("data_dir", str(base_dir))
+            storage_raw.setdefault("audit_log_path", str(base_dir / "audit.jsonl"))
+            storage_raw.setdefault("auth_db_path", str(base_dir / "oauth.db"))
     return AppConfig.model_validate(data)
