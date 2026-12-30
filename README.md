@@ -2,7 +2,7 @@
 
 **English** 👉 [README_EN.md](./README_EN.md) | **License**: [MIT](./LICENSE) | **Platform**: Windows First (macOS / Linux Manual Compatible)
 
-> **零套壳、零 OAuth 提取、零封号风险**：把官方 **Gemini 桌面客户端「工作模式」**（以及其他支持连接本地目录的桌面 AI 客户端）一键武装成具备**环境感知、按需技能库（Skills）、真实浏览器操控与三层安全护栏**的本地轻量级 Agent。
+> **不套壳、不提取 Token，直接基于官方客户端原生工作模式运行**：把官方 **Gemini 桌面客户端「工作模式」**（以及其他支持连接本地目录的桌面 AI 客户端）一键武装成具备**环境感知、按需技能库（Skills）、真实浏览器操控与三层安全护栏**的本地轻量级 Agent。
 
 ---
 
@@ -12,7 +12,7 @@
 
 | 方案对比 | 官方客户端裸用（默认工作模式） | 第三方非官方套壳 / Token 中转 | 本项目 `gemini-workmode-agent` (`fake-agent`) |
 | :--- | :--- | :--- | :--- |
-| **账号封禁风险** | 安全 | **极高**（提取 OAuth Token 违反 Google TOS） | **零风险**（100% 走官方原生工作模式与命令确认） |
+| **接入方式与合规性** | 官方原生 | **高风险**（提取 OAuth Token 违反 Google TOS） | **不套壳、不提取 Token**，直接基于官方客户端原生工作模式运行 |
 | **交互稳定性** | 触发 `/grill me` 等交互选项卡片时**极易未渲染死锁**，后续发消息无响应 | 视套壳实现而定 | **内置防死锁铁律**：强制纯文本编号列表提问，彻底杜绝会话挂起 |
 | **Windows 兼容性** | PowerShell 5.1 写中文脚本常因 GBK/UTF-16 编码或 `&&` 语法疯狂报错 | 视工具而定 | **原生防坑**：强制无 BOM UTF-8 写入规范 + 自动扫描本机 CLI 工具链 |
 | **本机与密钥安全** | 容易把项目 `.env` 真实密钥读上云端，无网页反提示词注入约束 | 凭证暴露风险高 | **三层护栏**：禁读 `.env*` 明文 + 抗间接提示词注入 + 浏览器缓存阅后即焚 |
@@ -68,7 +68,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 1. 创建带下划线置顶前缀的独立工作区（默认 `D:\_AI-Workspace`，无 D 盘则默认 `~\_AI-Workspace`）；
 2. **自动扫描你电脑上已安装的 CLI 工具**（如 `uv`、`pnpm`、`rg`、`fd`、`gh`、`pandoc`、`pdftotext`、`soffice`、`ffmpeg`、`sqlite3` 等）并写入手册；
 3. 检测可选的 `ego-browser` 浏览器引擎；
-4. 以 **无 BOM UTF-8** 渲染 `GEMINI.md`、`AGENTS.md`（可选 `CLAUDE.md`）、`skills/` 与 `clean-tmp.ps1`（重复运行不会删除 `inbox/outbox` 里已有的个人文件）；
+4. 以 **无 BOM UTF-8** 渲染 `GEMINI.md`、`AGENTS.md`（可选 `CLAUDE.md`）、`skills/` 与 `clean-tmp.ps1`（`-NonInteractive` 模式下默认跳过已存在的手册不覆盖，升级请加 `-Force`，覆盖前旧文件会自动备份到 `.backups\<yyyyMMdd-HHmmss>\`；`inbox/outbox` 中的个人文件永不触碰）；
 5. 可选将工作区一键**固定到 Windows 资源管理器「快速访问」**（方便弹窗 1 秒勾选）；
 6. **自动把填好真实路径的启动指令复制进系统剪贴板**（同时备份在工作区的 `LAUNCH_PROMPT.txt`）。
 
