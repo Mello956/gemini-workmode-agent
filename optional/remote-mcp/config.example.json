@@ -28,6 +28,7 @@
     "max_registered_clients": 20,
     "dcr_unused_client_ttl_seconds": 1800,
     "dcr_rate_limit_per_hour": 15,
+    "max_pending_auth": 100,
     "allowed_redirect_uri_prefixes": [
       "https://oauth-redirect.googleusercontent.com/r/",
       "https://vertexaisearch.cloud.google.com/oauth-redirect"
@@ -39,7 +40,8 @@
       "id": "workspace",
       "path": "D:\\_AI-Workspace",
       "mode": "rw",
-      "description": "Default fake-agent workspace (inbox/outbox/skills; manuals & scripts are write-protected)"
+      "allow_code_write": false,
+      "description": "Default fake-agent workspace (inbox/outbox/skills; manuals & code/scripts are write-protected)"
     }
   ],
   "security": {

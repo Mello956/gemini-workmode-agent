@@ -1,10 +1,11 @@
-"""V1.1-grade atomic backup-before-write engine (UTF-8 without BOM) with retention pruning.
+"""V1.1-grade atomic backup-before-write engine (UTF-8 without BOM) with locked retention pruning (R2-M5).
 
 Guarantees:
 1. Refuses to overwrite a directory.
 2. When overwriting an existing file, ALWAYS creates a verified backup under
-   <root>/.backups/<yyyyMMdd-HHmmss[-NN]>/<rel_path> BEFORE touching the target.
-3. Same-second consecutive backups never collide (increments -01, -02, ...).
+   <root>/.backups/<yyyyMMdd-HHmmss-ffffff-NNNNNN>/<rel_path> BEFORE touching the target.
+3. Thread-locked atomic os.mkdir snapshot reservation with 6-digit integer counter eliminates
+   same-second collisions, concurrency races, and lexicographical infinite-loop edge cases.
 4. Any backup creation or copy failure blocks the overwrite completely.
 5. Writes UTF-8 without BOM via temp file + atomic os.replace().
 6. Prunes oldest backup snapshots beyond max_backups to prevent disk exhaustion.
@@ -15,9 +16,13 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import threading
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+_BACKUP_LOCK = threading.Lock()
+_LAST_SEQ_BY_ROOT: dict[str, int] = {}
 
 
 class BackupWriteError(RuntimeError):
@@ -42,31 +47,58 @@ def _is_under_dir(candidate: Path, base_dir: Path) -> bool:
         return False
 
 
-def resolve_unique_backup_root(root_abs: Path) -> Path:
-    """Resolve a strictly monotonic timestamped directory under <root_abs>/.backups/."""
+def _parse_existing_max_seq(backups_base: Path) -> int:
+    max_seq = 0
+    if not backups_base.is_dir():
+        return 0
+    for p in backups_base.iterdir():
+        if not p.is_dir():
+            continue
+        tail = p.name.rsplit("-", 1)[-1]
+        if tail.isdigit():
+            val = int(tail)
+            if val > max_seq:
+                max_seq = val
+    return max_seq
+
+
+def create_unique_backup_root(root_abs: Path) -> Path:
+    """Atomically reserve and create a unique monotonic directory under <root_abs>/.backups/."""
     backups_base = root_abs / ".backups"
-    if backups_base.exists() and not backups_base.is_dir():
-        raise BackupWriteError(f"Cannot create backup directory because a file exists at: '{backups_base}'")
+    root_key = os.path.normcase(os.path.abspath(str(root_abs)))
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    existing_max = ""
-    if backups_base.is_dir():
-        names = [p.name for p in backups_base.iterdir() if p.is_dir()]
-        if names:
-            existing_max = max(names)
+    with _BACKUP_LOCK:
+        if backups_base.exists() and not backups_base.is_dir():
+            raise BackupWriteError(f"Cannot create backup directory because a file exists at: '{backups_base}'")
+        backups_base.mkdir(parents=True, exist_ok=True)
+        if not backups_base.is_dir():
+            raise BackupWriteError(f"Backup base directory verification failed: '{backups_base}'")
 
-    candidate = backups_base / stamp
-    if (not candidate.exists()) and (stamp > existing_max):
-        return candidate
+        seq = max(_LAST_SEQ_BY_ROOT.get(root_key, 0), _parse_existing_max_seq(backups_base))
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
 
-    base_stamp = max(stamp, existing_max[:22])
-    seq = 1
-    while True:
-        name = f"{base_stamp}-{seq:03d}"
-        candidate = backups_base / name
-        if (not candidate.exists()) and (name > existing_max):
+        for _ in range(10000):
+            seq += 1
+            candidate = backups_base / f"{stamp}-{seq:06d}"
+            try:
+                os.mkdir(str(candidate))
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise BackupWriteError(f"Failed to create backup snapshot directory '{candidate}': {exc}") from exc
+            _LAST_SEQ_BY_ROOT[root_key] = seq
             return candidate
-        seq += 1
+
+        raise BackupWriteError("Could not allocate unique backup snapshot directory after 10000 attempts.")
+
+
+# Backward-compatible alias
+resolve_unique_backup_root = create_unique_backup_root
+
+
+def _snapshot_sort_key(p: Path) -> tuple[int, str]:
+    tail = p.name.rsplit("-", 1)[-1]
+    return (int(tail) if tail.isdigit() else 0, p.name)
 
 
 def prune_old_backups(root_abs: Path, max_backups: int) -> None:
@@ -74,12 +106,13 @@ def prune_old_backups(root_abs: Path, max_backups: int) -> None:
     if max_backups <= 0:
         return
     backups_base = root_abs / ".backups"
-    if not backups_base.is_dir():
-        return
-    snapshots = sorted([p for p in backups_base.iterdir() if p.is_dir()], key=lambda p: p.name)
-    excess = len(snapshots) - max_backups
-    for old_dir in snapshots[: max(0, excess)]:
-        shutil.rmtree(str(old_dir), ignore_errors=True)
+    with _BACKUP_LOCK:
+        if not backups_base.is_dir():
+            return
+        snapshots = sorted([p for p in backups_base.iterdir() if p.is_dir()], key=_snapshot_sort_key)
+        excess = len(snapshots) - max_backups
+        for old_dir in snapshots[: max(0, excess)]:
+            shutil.rmtree(str(old_dir), ignore_errors=True)
 
 
 def safe_write_utf8_file(
@@ -111,7 +144,7 @@ def safe_write_utf8_file(
     backup_path: Path | None = None
 
     if target_abs.exists() and target_abs.is_file():
-        backup_root = resolve_unique_backup_root(root_abs)
+        backup_root = create_unique_backup_root(root_abs)
         backup_dest = backup_root.joinpath(*rel_posix.split("/"))
         if not _is_under_dir(backup_dest, backup_root):
             raise BackupWriteError(f"Backup destination escapes backup root: '{rel_posix}'")
@@ -132,10 +165,8 @@ def safe_write_utf8_file(
         backed_up = True
         backup_path = backup_dest
 
-    # Ensure parent directories exist
     target_abs.parent.mkdir(parents=True, exist_ok=True)
 
-    # Atomic temp-file write (UTF-8 without BOM)
     tmp_path: Path | None = None
     try:
         fd, tmp_name = tempfile.mkstemp(prefix=".rmcp-tmp-", dir=str(target_abs.parent))

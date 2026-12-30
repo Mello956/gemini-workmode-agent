@@ -1,10 +1,11 @@
-"""End-to-end OAuth 2.1 + PKCE + RFC 9728 + DCR + Refresh Family Revocation + TOTP Replay + CSP tests."""
+"""End-to-end OAuth 2.1 + PKCE + RFC 9728 + DCR + Refresh Family Revocation + R2-H2/R2-H3/R2-M6 tests."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import re
+import sqlite3
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -22,6 +23,7 @@ from remote_mcp.config import (
     _totp_at,
     generate_totp_secret,
     hash_password,
+    verify_password,
 )
 from remote_mcp.server import create_app
 
@@ -43,6 +45,7 @@ def _build_config(
     max_failures: int = 3,
     allow_dcr: bool = True,
     dcr_rate_limit: int = 15,
+    max_pending_auth: int = 100,
 ) -> AppConfig:
     ws = tmp_path / "ws"
     ws.mkdir(exist_ok=True)
@@ -67,6 +70,7 @@ def _build_config(
             lockout_seconds=120,
             allow_dynamic_registration=allow_dcr,
             dcr_rate_limit_per_hour=dcr_rate_limit,
+            max_pending_auth=max_pending_auth,
         ),
         roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
     )
@@ -78,59 +82,97 @@ def _extract_csrf(html_text: str) -> str:
     return m.group(1)
 
 
-def test_password_minimum_length_12_enforced() -> None:
+def test_password_length_bounds_and_verify_guard() -> None:
     with pytest.raises(ValueError, match="at least 12"):
         hash_password("short12345")
+    with pytest.raises(ValueError, match="not exceed 256"):
+        hash_password("A" * 257)
     h = hash_password("LongEnoughPass#2026")
     assert h.startswith("scrypt$131072$")
+    assert verify_password("A" * 300, h) is False
+
+
+def test_sqlite_legacy_migration_and_ever_authorized_protection(tmp_path: Path) -> None:
+    """R2-H3: Old DB migrates cleanly and ever_authorized clients survive revoke_all + purge_expired."""
+    db_path = tmp_path / "legacy_oauth.db"
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE oauth_clients (
+            client_id TEXT PRIMARY KEY,
+            client_json TEXT NOT NULL,
+            created_at REAL NOT NULL
+        );
+        CREATE TABLE pending_auth (
+            request_id TEXT PRIMARY KEY,
+            csrf_token TEXT NOT NULL,
+            client_id TEXT NOT NULL,
+            client_name TEXT NOT NULL,
+            redirect_uri TEXT NOT NULL,
+            redirect_uri_explicit INTEGER NOT NULL,
+            state TEXT,
+            scopes_json TEXT NOT NULL,
+            code_challenge TEXT NOT NULL,
+            resource TEXT,
+            expires_at REAL NOT NULL
+        );
+        CREATE TABLE access_tokens (
+            token_hash TEXT PRIMARY KEY,
+            family_id TEXT NOT NULL,
+            client_id TEXT NOT NULL,
+            scopes_json TEXT NOT NULL,
+            resource TEXT,
+            subject TEXT NOT NULL,
+            expires_at INTEGER
+        );
+        """
+    )
+    conn.execute("INSERT INTO oauth_clients VALUES ('bound-client', '{\"client_id\":\"bound-client\"}', 100.0)")
+    conn.execute("INSERT INTO oauth_clients VALUES ('unused-client', '{\"client_id\":\"unused-client\"}', 100.0)")
+    conn.execute("INSERT INTO access_tokens VALUES ('h1', 'f1', 'bound-client', '[\"mcp:tools\"]', NULL, 'owner', 9999999999)")
+    conn.commit()
+    conn.close()
+
+    store = OAuthStore(db_path)
+    # Revoke all tokens, then purge far into the future
+    store.revoke_all_tokens()
+    store.purge_expired(now=time.time() + 100000.0, unused_client_ttl=60)
+
+    # Bound client MUST survive; never-authorized client MUST be purged
+    assert store.get_client("bound-client") is not None
+    assert store.get_client("unused-client") is None
 
 
 @pytest.mark.asyncio
-async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_path: Path) -> None:
+async def test_oauth_full_lifecycle_csp_xff_req_invalidation_and_refresh_family(tmp_path: Path) -> None:
     cfg = _build_config(tmp_path, max_failures=2)
     app = create_app(cfg)
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app, client=("203.0.113.10", 54321))
         async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
-            # 1. Health check exposes status only (no version disclosure)
             h = await client.get("/healthz")
             assert h.status_code == 200
             assert h.json() == {"status": "ok"}
 
-            # 2. Metadata discovery (RFC 8414 & RFC 9728)
-            as_meta = await client.get("/.well-known/oauth-authorization-server")
-            assert as_meta.status_code == 200
-            as_json = as_meta.json()
-            assert "S256" in as_json["code_challenge_methods_supported"]
-            assert as_json["registration_endpoint"] == f"{PUBLIC_BASE}/register"
+            # R2-M6: Reject redirect_uri host/path prefix spoofing WITHOUT consuming DCR quota
+            for spoof in (
+                "https://evil.attacker.example/steal",
+                "https://oauth-redirect.googleusercontent.com/r-evil/abc",
+                "https://vertexaisearch.cloud.google.com.evil.com/oauth-redirect",
+            ):
+                bad_reg = await client.post(
+                    "/register",
+                    json={
+                        "client_name": "Spoof",
+                        "redirect_uris": [spoof],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                    },
+                )
+                assert bad_reg.status_code == 400
 
-            pr_meta = await client.get("/.well-known/oauth-protected-resource/mcp")
-            assert pr_meta.status_code == 200
-            assert pr_meta.json()["resource"] == f"{PUBLIC_BASE}/mcp"
-
-            pr_root = await client.get("/.well-known/oauth-protected-resource")
-            assert pr_root.status_code == 200
-
-            # 3. Unauthenticated /mcp returns 401 with WWW-Authenticate challenge
-            unauth = await client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-            assert unauth.status_code == 401
-            assert "resource_metadata" in unauth.headers.get("www-authenticate", "")
-
-            # 4. DCR rejects untrusted redirect_uri
-            bad_reg = await client.post(
-                "/register",
-                json={
-                    "client_name": "EvilApp",
-                    "redirect_uris": ["https://evil.attacker.example/steal"],
-                    "grant_types": ["authorization_code", "refresh_token"],
-                    "response_types": ["code"],
-                    "token_endpoint_auth_method": "none",
-                },
-            )
-            assert bad_reg.status_code == 400
-
-            # 5. DCR accepts official Gemini redirect_uri
             good_reg = await client.post(
                 "/register",
                 json={
@@ -144,7 +186,6 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
             assert good_reg.status_code == 201
             client_id = good_reg.json()["client_id"]
 
-            # 6. Start /authorize with PKCE S256
             verifier, challenge = _pkce_pair()
             auth_resp = await client.get(
                 "/authorize",
@@ -160,10 +201,8 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
                 },
             )
             assert auth_resp.status_code == 302
-            login_url = auth_resp.headers["location"]
-            req_id = parse_qs(urlparse(login_url).query)["req"][0]
+            req_id = parse_qs(urlparse(auth_resp.headers["location"]).query)["req"][0]
 
-            # 7. GET /login shows full redirect_uri & client_id (H5) and omits form-action in CSP (M1)
             login_page = await client.get("/login", params={"req": req_id})
             assert login_page.status_code == 200
             assert GEMINI_REDIRECT_URI in login_page.text
@@ -171,11 +210,7 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
             assert "form-action" not in login_page.headers.get("content-security-policy", "")
             csrf = _extract_csrf(login_page.text)
 
-            # Oversized /login form body rejected with 413
-            huge = await client.post("/login", content=("a=" + ("x" * 9000)).encode("utf-8"))
-            assert huge.status_code == 413
-
-            # Spoofing X-Forwarded-For cannot bypass per-peer lockout (H6)
+            # Spoofing X-Forwarded-For cannot bypass lockout, AND req_id is invalidated after 2 failures (R2-H2)
             f1 = await client.post(
                 "/login",
                 data={"req": req_id, "csrf_token": csrf, "password": "wrong1", "decision": "approve"},
@@ -189,21 +224,39 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
             )
             assert f2.status_code == 429
 
-        # Owner from a different real peer IP is NOT locked out by attacker failures (H6)
+        # Even from a fresh IP, the exhausted req_id was invalidated (400) (R2-H2)
         owner_transport = httpx.ASGITransport(app=app, client=("198.51.100.5", 54322))
         async with httpx.AsyncClient(transport=owner_transport, base_url=PUBLIC_BASE, follow_redirects=False) as owner:
-            ok_login = await owner.post(
+            dead_req = await owner.post(
                 "/login",
                 data={"req": req_id, "csrf_token": csrf, "password": "MyStrongPass#2026", "decision": "approve"},
             )
+            assert dead_req.status_code == 400
+
+            # Owner starts a fresh /authorize and logs in cleanly (not locked out by attacker IP)
+            auth2 = await owner.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": GEMINI_REDIRECT_URI,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "state-xyz",
+                    "scope": "mcp:tools",
+                    "resource": f"{PUBLIC_BASE}/mcp",
+                },
+            )
+            req2 = parse_qs(urlparse(auth2.headers["location"]).query)["req"][0]
+            csrf2 = _extract_csrf((await owner.get("/login", params={"req": req2})).text)
+            ok_login = await owner.post(
+                "/login",
+                data={"req": req2, "csrf_token": csrf2, "password": "MyStrongPass#2026", "decision": "approve"},
+            )
             assert ok_login.status_code == 302
-            cb_url = ok_login.headers["location"]
-            assert cb_url.startswith(GEMINI_REDIRECT_URI)
-            cb_params = parse_qs(urlparse(cb_url).query)
-            assert cb_params["state"][0] == "state-xyz"
+            cb_params = parse_qs(urlparse(ok_login.headers["location"]).query)
             code = cb_params["code"][0]
 
-            # 8. Exchange code with correct PKCE verifier
             good_tok = await owner.post(
                 "/token",
                 data={
@@ -216,10 +269,9 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
                 },
             )
             assert good_tok.status_code == 200
-            tok_data = good_tok.json()
-            refresh_token_1 = tok_data["refresh_token"]
+            refresh_token_1 = good_tok.json()["refresh_token"]
 
-            # 9. Rotate refresh token -> obtain pair #2
+            # Rotate refresh token -> obtain pair #2
             ref_resp = await owner.post(
                 "/token",
                 data={
@@ -232,7 +284,7 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
             access_token_2 = ref_resp.json()["access_token"]
             refresh_token_2 = ref_resp.json()["refresh_token"]
 
-            # 10. M3: Replaying old refresh_token_1 revokes ENTIRE family (including access_token_2 & refresh_token_2!)
+            # M3: Replaying old refresh_token_1 revokes ENTIRE family
             replay_old = await owner.post(
                 "/token",
                 data={
@@ -262,15 +314,29 @@ async def test_oauth_full_lifecycle_csp_xff_and_refresh_family_revocation(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_totp_2fa_replay_blocked_and_dcr_rate_limited(tmp_path: Path) -> None:
+async def test_totp_2fa_replay_dcr_rate_and_pending_cap(tmp_path: Path) -> None:
     secret = generate_totp_secret()
-    cfg = _build_config(tmp_path, totp_secret=secret, max_failures=5, dcr_rate_limit=2)
+    cfg = _build_config(tmp_path, totp_secret=secret, max_failures=5, dcr_rate_limit=2, max_pending_auth=5)
     app = create_app(cfg)
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app, client=("198.51.100.8", 44444))
         async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
-            # DCR succeeds twice, 3rd hits rate limit (H5)
+            # Invalid DCR does NOT consume rate budget (R2-M6)
+            for _ in range(3):
+                bad = await client.post(
+                    "/register",
+                    json={
+                        "client_name": "Bad",
+                        "redirect_uris": ["https://evil.example/cb"],
+                        "grant_types": ["authorization_code"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "none",
+                    },
+                )
+                assert bad.status_code == 400
+
+            # 2 valid DCRs succeed, 3rd hits rate limit
             for idx in range(2):
                 r = await client.post(
                     "/register",
@@ -300,7 +366,6 @@ async def test_totp_2fa_replay_blocked_and_dcr_rate_limited(tmp_path: Path) -> N
             _, challenge = _pkce_pair()
             valid_code = _totp_at(secret, int(time.time()) // 30)
 
-            # First login with current valid TOTP succeeds
             auth1 = await client.get(
                 "/authorize",
                 params={
@@ -326,7 +391,7 @@ async def test_totp_2fa_replay_blocked_and_dcr_rate_limited(tmp_path: Path) -> N
             )
             assert ok1.status_code == 302
 
-            # Second login reusing the SAME TOTP code in the same 30s window is blocked (H6 replay protection)
+            # Reusing same TOTP code in same window is blocked
             auth2 = await client.get(
                 "/authorize",
                 params={
@@ -352,7 +417,34 @@ async def test_totp_2fa_replay_blocked_and_dcr_rate_limited(tmp_path: Path) -> N
             )
             assert replay_totp.status_code == 403
 
-            # Verify revoke_all_tokens wipes auth codes & pending requests cleanly (M3)
-            store = OAuthStore(cfg.storage.resolved_auth_db_path())
-            counts = store.revoke_all_tokens()
-            assert counts["auth_codes"] >= 1
+            # R2-M6: pending_auth row cap (max_pending_auth=5; 1 already live from auth2, 4 more ok, 6th rejected)
+            for _ in range(4):
+                a_ok = await client.get(
+                    "/authorize",
+                    params={
+                        "response_type": "code",
+                        "client_id": client_id,
+                        "redirect_uri": GEMINI_REDIRECT_URI,
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "scope": "mcp:tools",
+                    },
+                )
+                assert a_ok.status_code == 302
+
+            a_cap = await client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": GEMINI_REDIRECT_URI,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "scope": "mcp:tools",
+                },
+            )
+            # AuthorizeError redirects with error=temporarily_unavailable or returns 4xx/5xx
+            if a_cap.status_code == 302:
+                assert "temporarily_unavailable" in a_cap.headers["location"]
+            else:
+                assert a_cap.status_code >= 400

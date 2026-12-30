@@ -1,10 +1,12 @@
-"""Local zero-dependency HTML authorization page (/login) with CSRF, scrypt, TOTP replay guard, and lockout.
+"""Local zero-dependency HTML authorization page (/login) with CSRF, serialized scrypt, TOTP replay guard, and lockout.
 
 Hardening:
-- Removes `form-action 'self'` from CSP so Chromium allows post-auth 302 redirects to Google's callback URL (M1).
+- Serializes password/TOTP verification and failure-counter updates under `anyio.Lock()` so concurrent
+  requests cannot exhaust memory (128 MiB per scrypt N=2^17) or race past lockout thresholds (R2-H2).
+- Invalidates a single `req_id` once its own failure count reaches `max_login_failures` (R2-H2).
+- Omits `form-action` from CSP so Chromium allows post-auth 302 redirects to Google's callback URL (M1).
 - Displays full `redirect_uri` and `client_id` so the owner can verify the binding request (H5).
-- Uses `request.client.host` (never raw spoofable X-Forwarded-For) and avoids global owner lockout DoS (H6).
-- Enforces max POST body size (8 KiB), runs scrypt off the event loop, and blocks TOTP code replay.
+- Uses `request.client.host` (never raw spoofable X-Forwarded-For) and enforces max POST body size (8 KiB).
 """
 
 from __future__ import annotations
@@ -154,6 +156,7 @@ def _render_error_page(title: str, message: str, status_code: int = 400) -> HTML
 
 def build_login_handlers(provider: LocalOAuthProvider):
     """Create Starlette GET/POST /login endpoint handler bound to provider."""
+    auth_lock = anyio.Lock()
 
     async def login_endpoint(request: Request) -> Response:
         auth_cfg = provider.config.auth
@@ -192,99 +195,108 @@ def build_login_handlers(provider: LocalOAuthProvider):
         password = parsed_form.get("password", [""])[0]
         totp_code = parsed_form.get("totp_code", [""])[0]
 
-        pending = store.get_pending_auth(req_id)
-        if pending is None:
-            return _render_error_page("授权请求已过期", "请返回 Gemini 客户端重新发起连接器授权。", status_code=400)
+        # Serialize auth critical section to cap scrypt RAM to 1x 128 MiB and eliminate failure-count races (R2-H2)
+        async with auth_lock:
+            pending = store.get_pending_auth(req_id)
+            if pending is None:
+                return _render_error_page("授权请求已过期", "请返回 Gemini 客户端重新发起连接器授权。", status_code=400)
 
-        if not csrf_submitted or not hmac.compare_digest(csrf_submitted, pending.csrf_token):
-            audit.record(
-                event_type="security_block",
-                action="login_csrf",
-                status="denied",
-                client_id=pending.client_id,
-                detail={"reason": "csrf_mismatch"},
-            )
-            return _render_error_page("安全校验失败", "CSRF 令牌无效，请刷新页面重试。", status_code=403)
+            if not csrf_submitted or not hmac.compare_digest(csrf_submitted, pending.csrf_token):
+                audit.record(
+                    event_type="security_block",
+                    action="login_csrf",
+                    status="denied",
+                    client_id=pending.client_id,
+                    detail={"reason": "csrf_mismatch"},
+                )
+                return _render_error_page("安全校验失败", "CSRF 令牌无效，请刷新页面重试。", status_code=403)
 
-        if decision == "deny":
-            redirect_url = provider.deny_pending_request(req_id)
-            return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
+            if decision == "deny":
+                redirect_url = provider.deny_pending_request(req_id)
+                return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
 
-        # Per-client-IP brute-force lockout (no global bucket so external attackers cannot lock out the owner)
-        ip_bucket = _client_bucket(request)
-        lock_rem = store.get_lockout_remaining(ip_bucket)
-        if lock_rem > 0:
-            audit.record(
-                event_type="security_block",
-                action="login_lockout",
-                status="denied",
-                client_id=pending.client_id,
-                detail={"bucket": ip_bucket, "remaining_seconds": lock_rem},
-            )
-            return HTMLResponse(
-                _render_login_html(
-                    pending,
-                    totp_enabled=auth_cfg.totp_enabled,
-                    error_message=f"认证错误次数过多，已锁定当前来源。请在 {lock_rem} 秒后重试。",
-                ),
-                status_code=429,
-                headers=SECURITY_HEADERS,
-            )
+            ip_bucket = _client_bucket(request)
+            lock_rem = store.get_lockout_remaining(ip_bucket)
+            if lock_rem > 0:
+                audit.record(
+                    event_type="security_block",
+                    action="login_lockout",
+                    status="denied",
+                    client_id=pending.client_id,
+                    detail={"bucket": ip_bucket, "remaining_seconds": lock_rem},
+                )
+                return HTMLResponse(
+                    _render_login_html(
+                        pending,
+                        totp_enabled=auth_cfg.totp_enabled,
+                        error_message=f"认证错误次数过多，已锁定当前来源。请在 {lock_rem} 秒后重试。",
+                    ),
+                    status_code=429,
+                    headers=SECURITY_HEADERS,
+                )
 
-        # Run CPU/memory-hard scrypt off the asyncio event loop
-        pw_ok = await anyio.to_thread.run_sync(verify_password, password, auth_cfg.password_hash)
+            pw_ok = await anyio.to_thread.run_sync(verify_password, password, auth_cfg.password_hash)
 
-        totp_ok = True
-        totp_replayed = False
-        matched_step: int | None = None
-        if auth_cfg.totp_enabled:
-            matched_step = verify_totp_step(auth_cfg.totp_secret, totp_code)
-            if matched_step is None:
-                totp_ok = False
-            elif pw_ok:
-                # Only consume step when password also matches
-                if not store.try_consume_totp_step(matched_step):
+            totp_ok = True
+            totp_replayed = False
+            if auth_cfg.totp_enabled:
+                matched_step = verify_totp_step(auth_cfg.totp_secret, totp_code)
+                if matched_step is None:
                     totp_ok = False
-                    totp_replayed = True
+                elif pw_ok:
+                    if not store.try_consume_totp_step(matched_step):
+                        totp_ok = False
+                        totp_replayed = True
 
-        if not (pw_ok and totp_ok):
-            ip_fails, ip_lock = store.record_login_failure(
-                ip_bucket,
-                max_failures=auth_cfg.max_login_failures,
-                lockout_seconds=auth_cfg.lockout_seconds,
-            )
-            audit.record(
-                event_type="security_block",
-                action="login_failed",
-                status="denied",
-                client_id=pending.client_id,
-                detail={
-                    "bucket": ip_bucket,
-                    "failures": ip_fails,
-                    "pw_ok": pw_ok,
-                    "totp_ok": totp_ok,
-                    "totp_replayed": totp_replayed,
-                },
-            )
-            if ip_lock > 0:
-                msg = f"认证失败次数达到上限，已锁定 {ip_lock} 秒。"
-                code = 429
-            elif totp_replayed:
-                msg = "该 6 位动态验证码已被使用，请等待下一组新验证码再试。"
-                code = 403
-            else:
-                left = max(0, auth_cfg.max_login_failures - ip_fails)
-                msg = f"主密码或动态验证码不正确（还可尝试 {left} 次）。"
-                code = 403
-            return HTMLResponse(
-                _render_login_html(pending, totp_enabled=auth_cfg.totp_enabled, error_message=msg),
-                status_code=code,
-                headers=SECURITY_HEADERS,
-            )
+            if not (pw_ok and totp_ok):
+                ip_fails, ip_lock = store.record_login_failure(
+                    ip_bucket,
+                    max_failures=auth_cfg.max_login_failures,
+                    lockout_seconds=auth_cfg.lockout_seconds,
+                )
+                req_fails, req_invalidated = store.increment_pending_failure(
+                    req_id,
+                    max_failures=auth_cfg.max_login_failures,
+                )
+                audit.record(
+                    event_type="security_block",
+                    action="login_failed",
+                    status="denied",
+                    client_id=pending.client_id,
+                    detail={
+                        "bucket": ip_bucket,
+                        "failures": ip_fails,
+                        "req_failures": req_fails,
+                        "req_invalidated": req_invalidated,
+                        "pw_ok": pw_ok,
+                        "totp_ok": totp_ok,
+                        "totp_replayed": totp_replayed,
+                    },
+                )
+                if req_invalidated:
+                    return _render_error_page(
+                        "授权请求已作废",
+                        "本次授权请求失败次数已达上限并已自动作废，请返回 Gemini 客户端重新发起绑定。",
+                        status_code=429 if ip_lock > 0 else 403,
+                    )
+                if ip_lock > 0:
+                    msg = f"认证失败次数达到上限，已锁定 {ip_lock} 秒。"
+                    code = 429
+                elif totp_replayed:
+                    msg = "该 6 位动态验证码已被使用，请等待下一组新验证码再试。"
+                    code = 403
+                else:
+                    left = max(0, auth_cfg.max_login_failures - max(ip_fails, req_fails))
+                    msg = f"主密码或动态验证码不正确（还可尝试 {left} 次）。"
+                    code = 403
+                return HTMLResponse(
+                    _render_login_html(pending, totp_enabled=auth_cfg.totp_enabled, error_message=msg),
+                    status_code=code,
+                    headers=SECURITY_HEADERS,
+                )
 
-        # Success: clear failure counter and issue authorization code
-        store.clear_login_failures(ip_bucket)
-        redirect_url = provider.approve_pending_request(req_id)
-        return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
+            store.clear_login_failures(ip_bucket)
+            redirect_url = provider.approve_pending_request(req_id)
+            return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
 
     return login_endpoint

@@ -1,4 +1,4 @@
-"""Unit tests for PathGuard hard filesystem boundary enforcement (including H2, H3, M6, M12)."""
+"""Unit tests for PathGuard hard filesystem boundary enforcement (Round 1 + Round 2)."""
 
 from __future__ import annotations
 
@@ -8,27 +8,30 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from remote_mcp.config import RootConfig, SecurityConfig
+from remote_mcp.config import AppConfig, FeatureFlags, RootConfig, SecurityConfig, StorageConfig
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
 
 
-def _make_guard(tmp_path: Path) -> tuple[PathGuard, Path, Path]:
+def _make_guard(tmp_path: Path) -> tuple[PathGuard, Path, Path, Path]:
     ws = tmp_path / "workspace"
+    code_ws = tmp_path / "code_repo"
     ro = tmp_path / "readonly_repo"
     ws.mkdir()
+    code_ws.mkdir()
     ro.mkdir()
     guard = PathGuard(
         roots=[
-            RootConfig(id="workspace", path=str(ws), mode="rw", description="RW workspace"),
+            RootConfig(id="workspace", path=str(ws), mode="rw", allow_code_write=False, description="Default workspace"),
+            RootConfig(id="code", path=str(code_ws), mode="rw", allow_code_write=True, description="Code repo"),
             RootConfig(id="repo", path=str(ro), mode="ro", description="RO repo"),
         ],
         security=SecurityConfig(),
     )
-    return guard, ws, ro
+    return guard, ws, code_ws, ro
 
 
 def test_valid_resolve_and_ro_enforcement(tmp_path: Path) -> None:
-    guard, ws, ro = _make_guard(tmp_path)
+    guard, ws, _, ro = _make_guard(tmp_path)
     (ws / "notes.md").write_text("hello", encoding="utf-8")
     (ro / "README.md").write_text("read only", encoding="utf-8")
 
@@ -62,7 +65,7 @@ def test_valid_resolve_and_ro_enforcement(tmp_path: Path) -> None:
     ],
 )
 def test_path_traversal_and_windows_tricks_blocked(tmp_path: Path, bad_path: str) -> None:
-    guard, _, _ = _make_guard(tmp_path)
+    guard, _, _, _ = _make_guard(tmp_path)
     with pytest.raises(PathGuardError):
         guard.resolve("workspace", bad_path, require_write=False)
 
@@ -80,6 +83,7 @@ def test_path_traversal_and_windows_tricks_blocked(tmp_path: Path, bad_path: str
         "db_credentials.yaml",
         "password.txt",
         "token.json",
+        "raw_secret",
         "service-account-prod.json",
         "terraform.tfstate",
         "oauth.db",
@@ -96,7 +100,7 @@ def test_path_traversal_and_windows_tricks_blocked(tmp_path: Path, bad_path: str
     ],
 )
 def test_sensitive_files_and_nested_git_hard_blocked(tmp_path: Path, secret_path: str) -> None:
-    guard, ws, _ = _make_guard(tmp_path)
+    guard, ws, _, _ = _make_guard(tmp_path)
     target = ws.joinpath(*secret_path.split("/"))
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("TOP_SECRET=12345", encoding="utf-8")
@@ -107,57 +111,150 @@ def test_sensitive_files_and_nested_git_hard_blocked(tmp_path: Path, secret_path
 
 
 @pytest.mark.parametrize(
-    "protected_write_path",
+    "source_path",
+    [
+        "src/tokenizer.py",
+        "auth/reset_password.tsx",
+        "pkg/csrf_token.go",
+        "lib/secret_manager.js",
+        "core/credential_helper.rs",
+    ],
+)
+def test_source_code_files_with_secret_keywords_not_false_blocked(tmp_path: Path, source_path: str) -> None:
+    """R2-M1: Regular source code files must not be blocked by broad secret keywords."""
+    guard, ws, _, _ = _make_guard(tmp_path)
+    target = ws.joinpath(*source_path.split("/"))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("// ordinary source code\n", encoding="utf-8")
+
+    resolved = guard.resolve("workspace", source_path, require_write=False, must_exist=True)
+    assert resolved.rel_posix == source_path
+
+
+@pytest.mark.parametrize(
+    "global_protected_write_path",
     [
         "GEMINI.md",
         "AGENTS.md",
         "CLAUDE.md",
+        "LAUNCH_PROMPT.txt",
         "skills/code-dev.md",
         ".agents/skills/evil.md",
         ".claude/settings.json",
         ".cursor/rules.md",
         ".vscode/tasks.json",
+        ".idea/workspace.xml",
+        ".windsurf/rules.md",
+        ".cline/settings.json",
+        ".roo/rules.md",
+        ".continue/config.json",
         ".github/workflows/ci.yml",
         "proj/.git/HEAD",
+        ".gitmodules",
         ".backups/20261230-000000/file.md",
         "conftest.py",
         "sub/conftest.py",
+        "sitecustomize.py",
+        "usercustomize.py",
+        "evil.pth",
+        "evil.pyw",
         "clean-tmp.ps1",
         "workspace/outbox/run.ps1",
         "workspace/outbox/run.bat",
         "workspace/outbox/run.cmd",
         "workspace/outbox/payload.vbs",
+        "workspace/outbox/share.scf",
+        "workspace/outbox/share.library-ms",
+        "workspace/outbox/share.searchconnector-ms",
+        "workspace/outbox/link.url",
+        "workspace/outbox/link.website",
+        "workspace/outbox/desktop.ini",
+        "workspace/outbox/setup.inf",
+        "workspace/outbox/app.jar",
+        "workspace/outbox/help.chm",
     ],
 )
-def test_trusted_manuals_and_autorun_entrypoints_write_protected(tmp_path: Path, protected_write_path: str) -> None:
-    guard, ws, _ = _make_guard(tmp_path)
-    # Manuals under workspace are still readable, just never remotely writable (H3)
-    if protected_write_path in ("GEMINI.md", "skills/code-dev.md"):
-        p = ws.joinpath(*protected_write_path.split("/"))
+def test_global_write_protected_files_blocked_even_with_allow_code_write(
+    tmp_path: Path, global_protected_write_path: str
+) -> None:
+    """R2-H4 & R2-L1: Global auto-exec, NTLM zero-click, manuals, and IDE dirs are ALWAYS write-protected."""
+    guard, ws, _, _ = _make_guard(tmp_path)
+    if global_protected_write_path in ("GEMINI.md", "skills/code-dev.md"):
+        p = ws.joinpath(*global_protected_write_path.split("/"))
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("# trusted", encoding="utf-8")
-        r = guard.resolve("workspace", protected_write_path, require_write=False, must_exist=True)
-        assert r.rel_posix == protected_write_path
+        r = guard.resolve("workspace", global_protected_write_path, require_write=False, must_exist=True)
+        assert r.rel_posix == global_protected_write_path
 
+    # Blocked on default workspace (allow_code_write=False) AND on code root (allow_code_write=True)
+    for rid in ("workspace", "code"):
+        with pytest.raises(PathGuardError) as exc_info:
+            guard.resolve(rid, global_protected_write_path, require_write=True)
+        assert exc_info.value.code in ("WRITE_PROTECTED", "SENSITIVE_PATH")
+
+
+@pytest.mark.parametrize("code_file", ["app.py", "index.js", "main.ts", "deploy.sh", "helper.rb"])
+def test_allow_code_write_per_root_policy(tmp_path: Path, code_file: str) -> None:
+    """R2-H4: Ordinary code files blocked on allow_code_write=False roots, allowed on allow_code_write=True roots."""
+    guard, _, _, _ = _make_guard(tmp_path)
     with pytest.raises(PathGuardError) as exc_info:
-        guard.resolve("workspace", protected_write_path, require_write=True)
-    assert exc_info.value.code in ("WRITE_PROTECTED", "SENSITIVE_PATH")
+        guard.resolve("workspace", code_file, require_write=True)
+    assert exc_info.value.code == "WRITE_PROTECTED"
+
+    allowed = guard.resolve("code", code_file, require_write=True)
+    assert allowed.rel_posix == code_file
 
 
-def test_root_config_rejects_drive_root_system_and_home(tmp_path: Path) -> None:
+def test_root_config_rejects_system_subtrees_and_storage_overlap(tmp_path: Path) -> None:
+    """R2-M4 & R2-H1: Block system subtrees, private storage overlap, and browser without allowed_domains."""
     with pytest.raises(ValidationError):
         RootConfig(id="bad_drive", path="C:\\", mode="ro")
     with pytest.raises(ValidationError):
         RootConfig(id="bad_win", path="C:\\Windows", mode="ro")
     with pytest.raises(ValidationError):
+        RootConfig(id="bad_sys32", path="C:\\Windows\\System32", mode="ro")
+    with pytest.raises(ValidationError):
         RootConfig(id="bad_home", path=str(Path.home()), mode="ro")
-    # Dedicated subdir under temp is valid
-    ok = RootConfig(id="ok_dir", path=str(tmp_path / "safe_ws"), mode="rw")
-    assert ok.id == "ok_dir"
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        with pytest.raises(ValidationError):
+            RootConfig(id="bad_appdata", path=str(Path(appdata) / "SubDir"), mode="ro")
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        with pytest.raises(ValidationError):
+            RootConfig(id="bad_localappdata", path=str(Path(local_appdata) / "gemini-workmode-remote"), mode="ro")
+
+    # Root overlapping storage.data_dir rejected by AppConfig
+    data_dir = tmp_path / "private_state"
+    ws_inside_data = data_dir / "ws"
+    ws_inside_data.mkdir(parents=True)
+    with pytest.raises(ValidationError, match="overlap private storage"):
+        AppConfig(
+            storage=StorageConfig(
+                data_dir=str(data_dir),
+                audit_log_path=str(data_dir / "audit.jsonl"),
+                auth_db_path=str(data_dir / "oauth.db"),
+            ),
+            roots=[RootConfig(id="ws", path=str(ws_inside_data), mode="rw")],
+        )
+
+    # Browser feature enabled without allowed_domains rejected (R2-H1)
+    safe_ws = tmp_path / "safe_ws"
+    safe_ws.mkdir()
+    with pytest.raises(ValidationError, match="allowed_domains"):
+        AppConfig(
+            storage=StorageConfig(
+                data_dir=str(data_dir),
+                audit_log_path=str(data_dir / "audit.jsonl"),
+                auth_db_path=str(data_dir / "oauth.db"),
+            ),
+            roots=[RootConfig(id="workspace", path=str(safe_ws), mode="rw")],
+            features=FeatureFlags(enable_tier2_browser=True),
+        )
 
 
 def test_symlink_escape_and_symlink_to_env_blocked(tmp_path: Path) -> None:
-    guard, ws, _ = _make_guard(tmp_path)
+    guard, ws, _, _ = _make_guard(tmp_path)
     outside = tmp_path / "outside.txt"
     outside.write_text("outside data", encoding="utf-8")
     env_file = ws / ".env"

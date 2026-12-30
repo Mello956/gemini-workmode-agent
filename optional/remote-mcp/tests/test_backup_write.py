@@ -1,12 +1,13 @@
-"""Unit tests for V1.1-grade atomic backup-before-write invariants & retention pruning (M7)."""
+"""Unit tests for V1.1-grade atomic backup-before-write invariants, concurrency & retention (R2-M5)."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from remote_mcp.security.backup import BackupWriteError, safe_write_utf8_file
+from remote_mcp.security.backup import BackupWriteError, create_unique_backup_root, safe_write_utf8_file
 
 
 def test_new_file_written_utf8_no_bom(tmp_path: Path) -> None:
@@ -54,6 +55,22 @@ def test_backup_retention_prunes_oldest_snapshots(tmp_path: Path) -> None:
     assert len(snapshots) == 3
     contents = [s.joinpath("doc.md").read_text(encoding="utf-8") for s in snapshots]
     assert contents == ["V2", "V3", "V4"]
+
+
+def test_concurrent_backup_directory_allocation_and_high_seq_no_deadlock(tmp_path: Path) -> None:
+    """R2-M5: Thread-safe atomic mkdir + integer sequence handles high counters >9999 without looping."""
+    backups_base = tmp_path / ".backups"
+    backups_base.mkdir()
+    (backups_base / "20261230-000000-000000-009999").mkdir()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: create_unique_backup_root(tmp_path), range(20)))
+
+    assert len({str(p) for p in results}) == 20
+    assert all(p.is_dir() for p in results)
+    # Sequence advanced monotonically past 9999
+    seqs = sorted(int(p.name.rsplit("-", 1)[-1]) for p in results)
+    assert seqs[0] >= 10000
 
 
 def test_backup_failure_blocks_overwrite_completely(tmp_path: Path) -> None:

@@ -2,8 +2,9 @@
 
 Hardening:
 - Forces output inside the configured outbox directory AND enforces action-specific file extension (H3).
-- Runs pandoc with `--sandbox` to prevent external/UNC/NTLM resource fetches (M5).
-- Runs soffice with an isolated temporary UserInstallation profile (M5).
+- Runs pandoc with `--sandbox` and soffice with an isolated temporary UserInstallation profile (M5).
+- Uses same-directory temp file + fsync + os.replace() atomic writes for binary outputs,
+  shares WriteRateLimiter, and strips sensitive env vars from subprocesses (R2-L3).
 - Tags returned text previews with `untrusted_external_data: true` (M5).
 """
 
@@ -21,8 +22,10 @@ from mcp.server.mcpserver import MCPServer
 
 from remote_mcp.config import AppConfig
 from remote_mcp.security.audit import AuditLogger
-from remote_mcp.security.backup import BackupWriteError, prune_old_backups, resolve_unique_backup_root, safe_write_utf8_file
+from remote_mcp.security.backup import BackupWriteError, create_unique_backup_root, prune_old_backups, safe_write_utf8_file
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
+from remote_mcp.tools.fs_write import WriteRateLimiter
+from remote_mcp.tools.safe_cmd import _build_sanitized_env
 
 ConversionAction = Literal["pdf_to_text", "md_to_docx", "docx_to_md", "office_to_pdf"]
 
@@ -39,7 +42,7 @@ def _backup_existing_binary(root_abs: Path, target_abs: Path, rel_posix: str, ma
         return None
     if target_abs.is_dir():
         raise BackupWriteError(f"Output path is a directory: '{rel_posix}'")
-    backup_root = resolve_unique_backup_root(root_abs)
+    backup_root = create_unique_backup_root(root_abs)
     backup_dest = backup_root.joinpath(*rel_posix.split("/"))
     backup_dest.parent.mkdir(parents=True, exist_ok=True)
     orig_size = target_abs.stat().st_size
@@ -50,13 +53,38 @@ def _backup_existing_binary(root_abs: Path, target_abs: Path, rel_posix: str, ma
     return os.path.relpath(str(backup_dest), str(root_abs)).replace("\\", "/")
 
 
+def _atomic_write_binary(src_file: Path, dst_file: Path) -> None:
+    """Copy binary artifact atomically via same-directory temp file + fsync + os.replace (R2-L3)."""
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".rmcp-bin-", dir=str(dst_file.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as out_f, src_file.open("rb") as in_f:
+                shutil.copyfileobj(in_f, out_f, length=65536)
+                out_f.flush()
+                os.fsync(out_f.fileno())
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+        os.replace(str(tmp_path), str(dst_file))
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
 def register_doc_tools(
     mcp: MCPServer,
     config: AppConfig,
     guard: PathGuard,
     audit: AuditLogger,
+    limiter: WriteRateLimiter | None = None,
 ) -> None:
     """Register Tier 2 atomic document conversion tool."""
+    write_limiter = limiter or WriteRateLimiter(config.security.write_rate_limit_per_minute)
 
     @mcp.tool()
     def convert_doc(
@@ -74,6 +102,19 @@ def register_doc_tools(
         if action not in ACTION_META:
             return json.dumps(
                 {"error": "UNSUPPORTED_ACTION", "message": f"Unsupported action '{action}'."},
+                ensure_ascii=False,
+            )
+
+        if not write_limiter.allow():
+            audit.record(
+                event_type="security_block",
+                action="convert_doc",
+                status="denied",
+                target=f"{input_root_id}:{input_rel_path}",
+                detail={"reason": "write_rate_limit_exceeded"},
+            )
+            return json.dumps(
+                {"error": "RATE_LIMITED", "message": "Write rate limit exceeded; please retry shortly."},
                 ensure_ascii=False,
             )
 
@@ -96,7 +137,6 @@ def register_doc_tools(
                     ensure_ascii=False,
                 )
 
-            # Force output strictly inside default_output_root / default_output_rel_dir with fixed extension (H3)
             out_root = config.doc_tools.default_output_root
             out_dir = config.doc_tools.default_output_rel_dir.replace("\\", "/").strip("/")
             raw_name = output_filename.strip()
@@ -138,6 +178,7 @@ def register_doc_tools(
 
         timeout = config.doc_tools.timeout_seconds
         max_backups = config.security.max_backups_per_root
+        clean_env = _build_sanitized_env()
         preview = ""
         backup_rel: str | None = None
 
@@ -147,7 +188,7 @@ def register_doc_tools(
                 if action == "pdf_to_text":
                     tmp_out = tmp_path / "out.txt"
                     argv = [tool_exe, "-layout", "-enc", "UTF-8", str(src.abs_path), str(tmp_out)]
-                    proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout)
+                    proc = subprocess.run(argv, shell=False, env=clean_env, capture_output=True, text=True, timeout=timeout)
                     if proc.returncode != 0 or not tmp_out.is_file():
                         raise RuntimeError(proc.stderr.strip() or "pdftotext failed")
                     text_out = tmp_out.read_text(encoding="utf-8", errors="replace")
@@ -169,7 +210,7 @@ def register_doc_tools(
                 elif action == "docx_to_md":
                     tmp_out = tmp_path / "out.md"
                     argv = [tool_exe, "--sandbox", str(src.abs_path), "-t", "gfm", "-o", str(tmp_out)]
-                    proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout)
+                    proc = subprocess.run(argv, shell=False, env=clean_env, capture_output=True, text=True, timeout=timeout)
                     if proc.returncode != 0 or not tmp_out.is_file():
                         raise RuntimeError(proc.stderr.strip() or "pandoc docx_to_md failed")
                     md_out = tmp_out.read_text(encoding="utf-8", errors="replace")
@@ -191,12 +232,11 @@ def register_doc_tools(
                 elif action == "md_to_docx":
                     tmp_out = tmp_path / "out.docx"
                     argv = [tool_exe, "--sandbox", str(src.abs_path), "-o", str(tmp_out)]
-                    proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout)
+                    proc = subprocess.run(argv, shell=False, env=clean_env, capture_output=True, text=True, timeout=timeout)
                     if proc.returncode != 0 or not tmp_out.is_file():
                         raise RuntimeError(proc.stderr.strip() or "pandoc md_to_docx failed")
                     backup_rel = _backup_existing_binary(dst.root_abs, dst.abs_path, dst.rel_posix, max_backups)
-                    dst.abs_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(str(tmp_out), str(dst.abs_path))
+                    _atomic_write_binary(tmp_out, dst.abs_path)
 
                 elif action == "office_to_pdf":
                     lo_profile = (tmp_path / "lo-profile").resolve()
@@ -212,13 +252,12 @@ def register_doc_tools(
                         str(tmp_path),
                         str(src.abs_path),
                     ]
-                    proc = subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=timeout)
+                    proc = subprocess.run(argv, shell=False, env=clean_env, capture_output=True, text=True, timeout=timeout)
                     produced = tmp_path / f"{src.abs_path.stem}.pdf"
                     if proc.returncode != 0 or not produced.is_file():
                         raise RuntimeError(proc.stderr.strip() or "soffice office_to_pdf failed")
                     backup_rel = _backup_existing_binary(dst.root_abs, dst.abs_path, dst.rel_posix, max_backups)
-                    dst.abs_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(str(produced), str(dst.abs_path))
+                    _atomic_write_binary(produced, dst.abs_path)
 
         except (RuntimeError, OSError, subprocess.SubprocessError, BackupWriteError) as exc:
             audit.record(

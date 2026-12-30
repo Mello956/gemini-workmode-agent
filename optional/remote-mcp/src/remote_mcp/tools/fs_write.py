@@ -1,4 +1,4 @@
-"""Tier 2 controlled write tools: write_file and edit_file with backups, line-ending preservation, and rate limiting."""
+"""Tier 2 controlled write tools: write_file and edit_file with backups, line-ending preservation, and shared rate limiter."""
 
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from remote_mcp.security.backup import BackupWriteError, safe_write_utf8_file
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
 
 
-class _WriteRateLimiter:
+class WriteRateLimiter:
+    """Thread-safe sliding-window rate limiter shared across Tier 2 write & doc conversion tools."""
+
     def __init__(self, max_per_minute: int) -> None:
         self._limit = max(1, max_per_minute)
         self._events: deque[float] = deque()
@@ -40,18 +42,20 @@ def register_write_tools(
     config: AppConfig,
     guard: PathGuard,
     audit: AuditLogger,
+    limiter: WriteRateLimiter | None = None,
 ) -> None:
     """Register Tier 2 file creation and exact-match editing tools."""
-    limiter = _WriteRateLimiter(config.security.write_rate_limit_per_minute)
+    write_limiter = limiter or WriteRateLimiter(config.security.write_rate_limit_per_minute)
 
     @mcp.tool()
     def write_file(root_id: str, rel_path: str, content: str) -> str:
         """Create or overwrite a UTF-8 (no BOM) text file inside an 'rw' root.
 
-        Refuses writing trusted manuals (GEMINI.md/AGENTS.md/skills/), .git/, IDE hooks, or
-        executable scripts. Automatically creates a verified backup under .backups/ on overwrite.
+        Refuses writing trusted manuals (GEMINI.md/AGENTS.md/skills/), .git/, IDE hooks,
+        zero-click NTLM/auto-exec files, and (when allow_code_write=false) code/script files.
+        Automatically creates a verified backup under .backups/ on overwrite.
         """
-        if not limiter.allow():
+        if not write_limiter.allow():
             audit.record(
                 event_type="security_block",
                 action="write_file",
@@ -134,7 +138,7 @@ def register_write_tools(
         if not target:
             return json.dumps({"error": "INVALID_TARGET", "message": "target string must not be empty."}, ensure_ascii=False)
 
-        if not limiter.allow():
+        if not write_limiter.allow():
             audit.record(
                 event_type="security_block",
                 action="edit_file",
@@ -160,7 +164,6 @@ def register_write_tools(
                     },
                     ensure_ascii=False,
                 )
-            # Decode strictly as UTF-8 while preserving original CRLF / LF line endings (M4)
             original = raw_bytes.decode("utf-8")
         except PathGuardError as exc:
             audit.record(
@@ -182,7 +185,6 @@ def register_write_tools(
         except OSError as exc:
             return json.dumps({"error": "READ_ERROR", "message": str(exc)}, ensure_ascii=False)
 
-        # Normalize target/replacement line endings if file uses CRLF and caller supplied LF
         uses_crlf = "\r\n" in original
         eff_target = target
         eff_replacement = replacement

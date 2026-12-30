@@ -138,7 +138,19 @@ def _cmd_lock_registration(args: argparse.Namespace) -> int:
     AppConfig.model_validate(data)
     cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     state = "UNLOCKED (DCR enabled)" if new_val else "LOCKED (DCR disabled)"
-    print(json.dumps({"ok": True, "config": str(cfg_path), "registration_state": state}, ensure_ascii=False, indent=2))
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "config": str(cfg_path),
+                "registration_state": state,
+                "restart_required": True,
+                "note": "Restart the Remote MCP server (stop-remote.ps1 then start-remote.ps1) for this change to take effect.",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
     return 0
 
 

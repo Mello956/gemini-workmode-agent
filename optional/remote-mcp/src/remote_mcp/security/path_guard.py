@@ -2,15 +2,16 @@
 
 Enforces:
 - Whitelisted root directories with per-root read-only ('ro') or read-write ('rw') modes
-- Lexical & realpath containment checks (blocks '..' traversal, symlinks, Windows junctions)
+  and per-root `allow_code_write` policy (R2-H4).
+- Lexical & realpath containment checks (blocks '..' traversal, symlinks, Windows junctions).
 - Rejection of UNC paths, drive prefixes, NTFS Alternate Data Streams (':'), null bytes,
-  and Windows reserved device names (CON, NUL, PRN, AUX, COM1..9, LPT1..9)
-- Unbypassable denylist for secrets (.env*, *.env, *.pem, *.key, *secret*, *credential*,
-  *password*, *token*, service-account*.json, terraform.tfstate*, *.db/*.sqlite, nested .git/config
-  and .git/hooks, .docker/config.json, SSH keys, browser profiles, etc.)
-- Write protection on trusted manuals (GEMINI.md/AGENTS.md/CLAUDE.md, skills/), IDE/agent config
-  dirs (.vscode, .agents, .claude, .cursor, .github, .git, .backups), and executable/auto-run
-  entrypoints (conftest.py, *.ps1, *.bat, *.cmd, *.vbs, *.lnk, etc.)
+  and Windows reserved device names (CON, NUL, PRN, AUX, COM1..9, LPT1..9).
+- Smart secret denylist (R2-M1): exact secret patterns blocked everywhere; broad keywords
+  (*secret*, *credential*, *password*, *passwd*, *token*) allow regular source-code files
+  (e.g. tokenizer.py, reset_password.tsx, csrf_token.go) while blocking config/data/plaintext files.
+- Global write protection on trusted manuals, IDE/agent dirs, nested .git, zero-click NTLM /
+  shell-trigger files (*.scf, *.library-ms, *.url, desktop.ini, *.inf, etc.), and Python
+  auto-exec hooks (sitecustomize.py, usercustomize.py, *.pth, conftest.py) (R2-H4 & R2-L1).
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import fnmatch
 import os
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import Any
 
 from remote_mcp.config import RootConfig, SecurityConfig
 
@@ -33,8 +35,8 @@ WINDOWS_RESERVED_NAMES = frozenset(
     }
 )
 
-# Denied for BOTH read and write at any depth
-DEFAULT_DENIED_FILE_GLOBS = (
+# Always denied for BOTH read and write regardless of file extension
+ALWAYS_DENIED_FILE_GLOBS = (
     ".env",
     ".env.*",
     "*.env",
@@ -53,11 +55,6 @@ DEFAULT_DENIED_FILE_GLOBS = (
     "*.tfvars",
     "terraform.tfstate",
     "terraform.tfstate.*",
-    "*secret*",
-    "*credential*",
-    "*password*",
-    "*passwd*",
-    "*token*",
     "service-account*.json",
     "kubeconfig",
     "kubeconfig.*",
@@ -83,6 +80,54 @@ DEFAULT_DENIED_FILE_GLOBS = (
     "local state",
 )
 
+# Broad secret keywords (R2-M1): blocked on config/data/plaintext/extensionless files,
+# but NOT on ordinary programming language source files (e.g. tokenizer.py, reset_password.tsx).
+BROAD_SECRET_GLOBS = (
+    "*secret*",
+    "*credential*",
+    "*password*",
+    "*passwd*",
+    "*token*",
+)
+
+SOURCE_CODE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".pyi",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".mts",
+        ".cts",
+        ".jsx",
+        ".tsx",
+        ".go",
+        ".rs",
+        ".java",
+        ".kt",
+        ".kts",
+        ".c",
+        ".h",
+        ".cpp",
+        ".hpp",
+        ".cc",
+        ".cs",
+        ".vue",
+        ".svelte",
+        ".rb",
+        ".php",
+        ".swift",
+        ".scala",
+        ".lua",
+        ".css",
+        ".scss",
+        ".less",
+        ".html",
+        ".htm",
+    }
+)
+
 # Denied for BOTH read and write at any depth
 DEFAULT_DENIED_DIR_NAMES = frozenset(
     {
@@ -102,8 +147,8 @@ NESTED_DENIED_DIR_SUBPATHS: dict[str, frozenset[str]] = {
     ".docker": frozenset({"config.json"}),
 }
 
-# Protected from remote WRITE/OVERWRITE at any depth (still readable where appropriate)
-WRITE_PROTECTED_DIR_NAMES = frozenset(
+# Protected from remote WRITE/OVERWRITE at any depth regardless of allow_code_write (R2-H4 & R2-L1)
+GLOBAL_WRITE_PROTECTED_DIR_NAMES = frozenset(
     {
         ".backups",
         ".git",
@@ -112,15 +157,25 @@ WRITE_PROTECTED_DIR_NAMES = frozenset(
         ".claude",
         ".cursor",
         ".github",
+        ".idea",
+        ".windsurf",
+        ".cline",
+        ".roo",
+        ".continue",
         "skills",
     }
 )
 
-WRITE_PROTECTED_FILE_GLOBS = (
+GLOBAL_WRITE_PROTECTED_FILE_GLOBS = (
     "gemini.md",
     "agents.md",
     "claude.md",
+    "launch_prompt.txt",
     "conftest.py",
+    "sitecustomize.py",
+    "usercustomize.py",
+    ".gitmodules",
+    "desktop.ini",
     "clean-tmp.ps1",
     "*.ps1",
     "*.psm1",
@@ -138,6 +193,41 @@ WRITE_PROTECTED_FILE_GLOBS = (
     "*.exe",
     "*.dll",
     "*.scr",
+    "*.com",
+    "*.pif",
+    "*.scf",
+    "*.library-ms",
+    "*.searchconnector-ms",
+    "*.url",
+    "*.website",
+    "*.inf",
+    "*.cpl",
+    "*.msc",
+    "*.chm",
+    "*.jar",
+    "*.pth",
+    "*.pyw",
+    "*.pyc",
+    "*.pyd",
+)
+
+# Additionally blocked from remote WRITE when root.allow_code_write == False (R2-H4)
+CODE_WRITE_RESTRICTED_GLOBS = (
+    "*.py",
+    "*.js",
+    "*.mjs",
+    "*.cjs",
+    "*.ts",
+    "*.mts",
+    "*.cts",
+    "*.jsx",
+    "*.tsx",
+    "*.sh",
+    "*.bash",
+    "*.rb",
+    "*.pl",
+    "*.php",
+    "*.lua",
 )
 
 
@@ -184,8 +274,8 @@ class PathGuard:
             real_root = Path(os.path.realpath(str(r.resolved_path())))
             self._roots[r.id] = (r, real_root)
 
-        self._denied_globs = tuple(
-            g.lower() for g in (*DEFAULT_DENIED_FILE_GLOBS, *security.extra_denied_globs)
+        self._always_denied_globs = tuple(
+            g.lower() for g in (*ALWAYS_DENIED_FILE_GLOBS, *security.extra_denied_globs)
         )
         self._denied_dirs = frozenset(
             {
@@ -198,13 +288,14 @@ class PathGuard:
     def root_ids(self) -> list[str]:
         return list(self._roots.keys())
 
-    def list_roots(self) -> list[dict[str, str]]:
+    def list_roots(self) -> list[dict[str, Any]]:
         return [
             {
                 "id": cfg.id,
                 "mode": cfg.mode,
+                "allow_code_write": cfg.allow_code_write,
                 "description": cfg.description,
-                "exists": "true" if abs_root.exists() else "false",
+                "exists": abs_root.exists(),
             }
             for cfg, abs_root in self._roots.values()
         ]
@@ -247,7 +338,6 @@ class PathGuard:
                     "Colon / NTFS Alternate Data Streams are forbidden in path segments.",
                     "ADS_FORBIDDEN",
                 )
-            # Strip trailing spaces/dots (Windows silently strips them, which can bypass extension checks)
             clean_seg = seg.rstrip(" .")
             if not clean_seg:
                 raise PathGuardError(f"Invalid path segment '{seg}'.", "INVALID_PATH")
@@ -257,15 +347,20 @@ class PathGuard:
             parts.append(seg)
         return parts
 
-    def is_rel_denied(self, rel_parts: list[str], *, for_write: bool = False) -> str | None:
+    def is_rel_denied(
+        self,
+        rel_parts: list[str],
+        *,
+        for_write: bool = False,
+        allow_code_write: bool = False,
+    ) -> str | None:
         """Return denial reason string if rel_parts hits a sensitive or write-protected rule."""
         if not rel_parts:
             return None
 
-        # Normalize trailing spaces/dots per segment for Windows-safe matching
         lowered = [p.rstrip(" .").lower() for p in rel_parts]
 
-        # 1. Nested sensitive directory subpaths (e.g. any/path/.git/config, any/path/.git/hooks/*, .docker/config.json)
+        # 1. Nested sensitive directory subpaths (e.g. any/path/.git/config, .git/hooks/*, .docker/config.json)
         for idx, seg in enumerate(lowered):
             blocked_children = NESTED_DENIED_DIR_SUBPATHS.get(seg)
             if blocked_children and idx + 1 < len(lowered):
@@ -278,24 +373,44 @@ class PathGuard:
             if seg in self._denied_dirs:
                 return f"Access to protected directory '{seg}' is forbidden."
 
-        # 3. Sensitive file/pattern globs (denied for read and write)
+        # 3. Exact sensitive file/pattern globs (denied for read and write everywhere)
         for seg in lowered:
-            for pattern in self._denied_globs:
+            for pattern in self._always_denied_globs:
                 if fnmatch.fnmatch(seg, pattern):
                     return f"Access to sensitive file/pattern '{seg}' (matched '{pattern}') is forbidden."
 
-        # 4. Write-only protections (prevent remote tampering of trusted manuals, skills, .git, scripts)
+        # 4. Broad secret keywords (R2-M1): allow ordinary source-code leaf filenames while blocking config/data
+        leaf = lowered[-1]
+        leaf_ext = Path(leaf).suffix.lower()
+        for idx, seg in enumerate(lowered):
+            is_leaf = idx == len(lowered) - 1
+            if is_leaf and leaf_ext in SOURCE_CODE_EXTENSIONS:
+                continue
+            for pattern in BROAD_SECRET_GLOBS:
+                if fnmatch.fnmatch(seg, pattern):
+                    # If an intermediate directory name matches (e.g. secrets/foo.json), block unless leaf is source
+                    if (not is_leaf) and leaf_ext in SOURCE_CODE_EXTENSIONS:
+                        continue
+                    return f"Access to sensitive file/pattern '{seg}' (matched '{pattern}') is forbidden."
+
+        # 5. Write-only protections (R2-H4 & R2-L1)
         if for_write:
             for seg in lowered:
-                if seg in WRITE_PROTECTED_DIR_NAMES:
+                if seg in GLOBAL_WRITE_PROTECTED_DIR_NAMES:
                     return f"Remote modification under protected directory '{seg}/' is forbidden."
-            leaf = lowered[-1]
-            for pattern in WRITE_PROTECTED_FILE_GLOBS:
+            for pattern in GLOBAL_WRITE_PROTECTED_FILE_GLOBS:
                 if fnmatch.fnmatch(leaf, pattern):
                     return (
-                        f"Remote modification of protected manual/executable file '{leaf}' "
+                        f"Remote modification of protected manual/auto-exec file '{leaf}' "
                         f"(matched '{pattern}') is forbidden."
                     )
+            if not allow_code_write:
+                for pattern in CODE_WRITE_RESTRICTED_GLOBS:
+                    if fnmatch.fnmatch(leaf, pattern):
+                        return (
+                            f"Remote writing of code/script file '{leaf}' is disabled on this root "
+                            "(set allow_code_write=true on dedicated code roots to enable)."
+                        )
 
         return None
 
@@ -359,21 +474,32 @@ class PathGuard:
 
         parts = self._sanitize_rel_parts(rel_path)
 
-        deny_reason = self.is_rel_denied(parts, for_write=require_write)
+        deny_reason = self.is_rel_denied(
+            parts,
+            for_write=require_write,
+            allow_code_write=root_cfg.allow_code_write,
+        )
         if deny_reason:
-            code = "WRITE_PROTECTED" if (require_write and self.is_rel_denied(parts, for_write=False) is None) else "SENSITIVE_PATH"
+            code = (
+                "WRITE_PROTECTED"
+                if (require_write and self.is_rel_denied(parts, for_write=False) is None)
+                else "SENSITIVE_PATH"
+            )
             raise PathGuardError(deny_reason, code)
 
         candidate = real_root.joinpath(*parts) if parts else real_root
         resolved_abs = self._assert_contained(real_root, candidate)
 
-        # Re-check the resolved relative path after symlink/junction dereferencing
         rel_after = os.path.relpath(str(resolved_abs), str(real_root))
         if rel_after not in (".", ""):
             after_parts = [p for p in rel_after.replace("\\", "/").split("/") if p and p != "."]
             if ".." in after_parts:
                 raise PathGuardError("Resolved path escapes allowed root.", "PATH_ESCAPE")
-            deny_after = self.is_rel_denied(after_parts, for_write=require_write)
+            deny_after = self.is_rel_denied(
+                after_parts,
+                for_write=require_write,
+                allow_code_write=root_cfg.allow_code_write,
+            )
             if deny_after:
                 code = (
                     "WRITE_PROTECTED"

@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import struct
+import tempfile
 import time
 from pathlib import Path
 from typing import Literal
@@ -20,24 +21,17 @@ DEFAULT_DATA_DIR = "%LOCALAPPDATA%\\gemini-workmode-remote"
 DEFAULT_CONFIG_PATH = "%LOCALAPPDATA%\\gemini-workmode-remote\\config.json"
 
 MIN_PASSWORD_LENGTH = 12
+MAX_PASSWORD_LENGTH = 256
 DEFAULT_SCRYPT_N = 131072  # 2^17 (OWASP recommended minimum)
 SCRYPT_MAXMEM = 256 * 1024 * 1024  # 256 MiB required for N=2^17, r=8
 
-FORBIDDEN_SYSTEM_PATHS_LOWER = frozenset(
-    {
-        "c:\\windows",
-        "c:\\program files",
-        "c:\\program files (x86)",
-        "c:\\programdata",
-        "c:\\users",
-        "/",
-        "/etc",
-        "/usr",
-        "/var",
-        "/root",
-        "/bin",
-        "/sbin",
-    }
+POSIX_FORBIDDEN_SUBTREES = (
+    "/etc",
+    "/usr",
+    "/var",
+    "/root",
+    "/bin",
+    "/sbin",
 )
 
 
@@ -47,10 +41,40 @@ def expand_win_path(raw: str) -> Path:
     return Path(expanded).resolve()
 
 
+def _is_same_or_under(candidate: Path, base: Path) -> bool:
+    try:
+        c = os.path.normcase(os.path.realpath(str(candidate)))
+        b = os.path.normcase(os.path.realpath(str(base)))
+        return os.path.commonpath([c, b]) == b
+    except (OSError, ValueError):
+        return False
+
+
+def _paths_overlap(p1: Path, p2: Path) -> bool:
+    return _is_same_or_under(p1, p2) or _is_same_or_under(p2, p1)
+
+
+def _get_forbidden_system_subtrees() -> list[Path]:
+    """Collect OS system directories whose entire subtrees must never be exposed as roots (R2-M4)."""
+    dirs: list[Path] = []
+    for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramData", "APPDATA"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            dirs.append(Path(val).resolve())
+    for literal in ("C:\\Windows", "C:\\Program Files", "C:\\Program Files (x86)", "C:\\ProgramData"):
+        dirs.append(Path(literal).resolve())
+    if os.name != "nt":
+        for p in POSIX_FORBIDDEN_SUBTREES:
+            dirs.append(Path(p).resolve())
+    return dirs
+
+
 def hash_password(password: str, *, n: int = DEFAULT_SCRYPT_N, r: int = 8, p: int = 1) -> str:
     """Hash a master password with scrypt (OWASP-aligned N=2^17, zero external deps)."""
     if not password or len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"Master password must be at least {MIN_PASSWORD_LENGTH} characters long.")
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Master password must not exceed {MAX_PASSWORD_LENGTH} characters.")
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(
         password.encode("utf-8"),
@@ -67,8 +91,8 @@ def hash_password(password: str, *, n: int = DEFAULT_SCRYPT_N, r: int = 8, p: in
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    """Constant-time verification against a scrypt hash string."""
-    if not password or not stored_hash:
+    """Constant-time verification against a scrypt hash string (R2-H2 length & memory guarded)."""
+    if not password or len(password) > MAX_PASSWORD_LENGTH or not stored_hash:
         return False
     parts = stored_hash.split("$")
     if len(parts) != 6 or parts[0] != "scrypt":
@@ -79,15 +103,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
         expected = base64.urlsafe_b64decode(parts[5].encode("ascii"))
     except Exception:
         return False
-    actual = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=n,
-        r=r,
-        p=p,
-        maxmem=SCRYPT_MAXMEM,
-        dklen=len(expected),
-    )
+    try:
+        actual = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n,
+            r=r,
+            p=p,
+            maxmem=SCRYPT_MAXMEM,
+            dklen=len(expected),
+        )
+    except (ValueError, MemoryError):
+        return False
     return hmac.compare_digest(actual, expected)
 
 
@@ -206,6 +233,7 @@ class AuthConfig(BaseModel):
     max_registered_clients: int = Field(default=20, ge=1, le=200)
     dcr_unused_client_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
     dcr_rate_limit_per_hour: int = Field(default=15, ge=1, le=200)
+    max_pending_auth: int = Field(default=100, ge=5, le=1000)
     allowed_redirect_uri_prefixes: list[str] = Field(
         default_factory=lambda: [
             "https://oauth-redirect.googleusercontent.com/r/",
@@ -225,21 +253,38 @@ class RootConfig(BaseModel):
     id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
     path: str
     mode: Literal["ro", "rw"] = "ro"
+    allow_code_write: bool = False
     description: str = ""
 
     @field_validator("path")
     @classmethod
     def _validate_safe_root(cls, v: str) -> str:
         resolved = expand_win_path(v)
-        # Reject filesystem/drive roots (e.g. C:\, D:\, /)
+        # 1. Reject filesystem/drive roots (e.g. C:\, D:\, /)
         if resolved == resolved.parent:
             raise ValueError(f"Refusing to expose drive/filesystem root as workspace: '{resolved}'")
 
-        norm = os.path.normcase(str(resolved)).rstrip("\\/")
-        if norm in FORBIDDEN_SYSTEM_PATHS_LOWER:
-            raise ValueError(f"Refusing to expose protected system directory: '{resolved}'")
+        # 2. Reject protected system directories AND all their subdirectories (R2-M4)
+        for sys_dir in _get_forbidden_system_subtrees():
+            if _is_same_or_under(resolved, sys_dir):
+                raise ValueError(f"Refusing to expose protected system directory or subdirectory: '{resolved}'")
 
-        # Reject OS user home directory itself (must use a dedicated subdirectory)
+        # 3. Reject LOCALAPPDATA and its non-Temp subdirectories (preserves %TEMP% for tests)
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_appdata:
+            la_path = Path(local_appdata).resolve()
+            temp_path = Path(tempfile.gettempdir()).resolve()
+            if _is_same_or_under(resolved, la_path):
+                is_strict_temp_child = _is_same_or_under(resolved, temp_path) and (
+                    os.path.normcase(str(resolved)) != os.path.normcase(str(temp_path))
+                )
+                if not is_strict_temp_child:
+                    raise ValueError(f"Refusing to expose LOCALAPPDATA directory: '{resolved}'")
+
+        # 4. Reject C:\Users root and OS user home directory itself
+        norm = os.path.normcase(str(resolved)).rstrip("\\/")
+        if norm == "c:\\users":
+            raise ValueError(f"Refusing to expose users parent directory: '{resolved}'")
         try:
             home_norm = os.path.normcase(str(Path.home().resolve())).rstrip("\\/")
             if norm == home_norm:
@@ -325,12 +370,32 @@ class AppConfig(BaseModel):
     safe_commands: SafeCommandsConfig = Field(default_factory=SafeCommandsConfig)
 
     @model_validator(mode="after")
-    def _validate_unique_roots(self) -> "AppConfig":
+    def _validate_cross_field_rules(self) -> "AppConfig":
+        # 1. Unique root IDs + no overlap with private storage data_dir (R2-M4)
         seen: set[str] = set()
+        data_dir = self.storage.resolved_data_dir()
         for r in self.roots:
             if r.id in seen:
                 raise ValueError(f"Duplicate root id in config: {r.id}")
             seen.add(r.id)
+            root_path = r.resolved_path()
+            if _paths_overlap(root_path, data_dir):
+                raise ValueError(
+                    f"Root '{r.id}' ({root_path}) must not overlap private storage data_dir ({data_dir})."
+                )
+
+        # 2. Browser tool requires explicit non-empty allowed_domains when enabled (R2-H1)
+        if self.features.enable_tier2_browser:
+            valid_domains = [
+                d.strip().lower().lstrip(".")
+                for d in self.browser_tools.allowed_domains
+                if d and d.strip().lstrip(".") and "." in d.strip().lstrip(".")
+            ]
+            if not valid_domains:
+                raise ValueError(
+                    "features.enable_tier2_browser=true requires at least one valid domain in browser_tools.allowed_domains."
+                )
+
         return self
 
 

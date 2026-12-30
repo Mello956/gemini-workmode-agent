@@ -1,4 +1,10 @@
-"""Tier 1 read-only tools: list_roots, bootstrap_workspace, list_files, read_file, search_text."""
+"""Tier 1 read-only tools: list_roots, bootstrap_workspace, list_files, read_file, search_text.
+
+Hardening (Round 2):
+- `read_file` computes and returns full raw-file `sha256` for optimistic-lock loop with `edit_file` (R2-M3).
+- `search_text` uses `rg --json` with a hard 30s kill timer and limit+1 off-by-one fix (R2-M2).
+- `list_roots` & `bootstrap_workspace` expose `allow_code_write` per root (R2-H4).
+"""
 
 from __future__ import annotations
 
@@ -8,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +27,23 @@ from remote_mcp.security.path_guard import PathGuard, PathGuardError
 
 def _is_binary_bytes(sample: bytes) -> bool:
     return b"\x00" in sample
+
+
+def _sha256_file_stream(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _strip_win_extended_prefix(path_str: str) -> str:
+    if path_str.startswith("\\\\?\\"):
+        return path_str[4:]
+    return path_str
 
 
 def register_read_tools(
@@ -66,7 +90,6 @@ def register_read_tools(
             )
             return json.dumps({"error": exc.code, "message": exc.reason}, ensure_ascii=False)
 
-        # 1. Load master manual (GEMINI.md -> AGENTS.md -> CLAUDE.md) with integrity hash
         manual_file = ""
         manual_content = ""
         manual_sha256 = ""
@@ -88,7 +111,6 @@ def register_read_tools(
             except (PathGuardError, OSError):
                 continue
 
-        # 2. List on-demand skill files under skills/ (filenames only to save tokens)
         skill_files: list[str] = []
         try:
             skills_dir = guard.resolve(target_root_id, "skills", require_write=False, must_exist=True, allow_dir=True)
@@ -103,7 +125,6 @@ def register_read_tools(
         except (PathGuardError, OSError):
             pass
 
-        # 3. List inbox files (workspace/inbox -> inbox), skipping sensitive files, symlinks & junctions
         inbox_rel = ""
         inbox_files: list[dict[str, Any]] = []
         for candidate_inbox in ("workspace/inbox", "inbox"):
@@ -135,6 +156,7 @@ def register_read_tools(
 
         payload: dict[str, Any] = {
             "active_root_id": target_root_id,
+            "active_root_allow_code_write": root_resolved.root.allow_code_write,
             "roots": roots,
             "enabled_features": config.features.model_dump(),
             "master_manual": {
@@ -152,7 +174,8 @@ def register_read_tools(
                 "entries": inbox_files,
             },
             "next_step_hint": (
-                "Follow master_manual rules. Read specific files in available_skills via read_file ONLY when needed for the task."
+                "Follow master_manual rules. Read specific files in available_skills via read_file ONLY when needed. "
+                "On roots with allow_code_write=false, do NOT try to write code/script files; call built-in tools directly."
             ),
         }
 
@@ -205,7 +228,6 @@ def register_read_tools(
             cur_path = Path(current_root)
             depth = len(cur_path.parts) - base_depth
 
-            # Prune denied, symlink, or NTFS junction directories in-place (M10)
             kept_dirs: list[str] = []
             for d in sorted(dirs):
                 d_abs = cur_path / d
@@ -268,7 +290,10 @@ def register_read_tools(
         start_line: int = 1,
         end_line: int = 200,
     ) -> str:
-        """Read UTF-8 text lines from a file inside a whitelisted root (1-indexed, inclusive)."""
+        """Read UTF-8 text lines from a file inside a whitelisted root (1-indexed, inclusive).
+
+        Also returns full raw-file `sha256` for optimistic locking with `edit_file(expected_sha256=...)`.
+        """
         start_line = max(1, start_line)
         end_line = max(start_line, min(end_line, start_line + 800))
 
@@ -296,6 +321,8 @@ def register_read_tools(
                     ensure_ascii=False,
                 )
 
+            file_sha256 = _sha256_file_stream(resolved.abs_path)
+
             max_bytes = config.security.max_read_bytes
             lines_out: list[str] = []
             acc_bytes = 0
@@ -303,7 +330,6 @@ def register_read_tools(
             has_more = False
             actual_end = start_line - 1
 
-            # Stop immediately once past end_line to avoid scanning huge files (M9)
             with resolved.abs_path.open("r", encoding="utf-8", errors="replace") as f:
                 for idx, line in enumerate(f, start=1):
                     if idx < start_line:
@@ -334,6 +360,7 @@ def register_read_tools(
         payload: dict[str, Any] = {
             "root_id": root_id,
             "path": resolved.rel_posix,
+            "sha256": file_sha256,
             "start_line": start_line,
             "end_line": actual_end,
             "has_more": has_more,
@@ -364,11 +391,13 @@ def register_read_tools(
         case_sensitive: bool = False,
         max_results: int = 50,
     ) -> str:
-        """Search plain-text string occurrences within a whitelisted root (uses rg when available)."""
+        """Search plain-text string occurrences within a whitelisted root (uses rg --json with 30s timeout)."""
         if not query or not query.strip():
             return json.dumps({"error": "INVALID_QUERY", "message": "Query must not be empty."}, ensure_ascii=False)
 
         limit = max(1, min(max_results, config.security.max_search_results))
+        probe_limit = limit + 1  # Fetch 1 extra match to avoid off-by-one truncated flag (R2-M2)
+
         try:
             target = guard.resolve(root_id, rel_path, require_write=False, must_exist=True, allow_dir=True)
         except PathGuardError as exc:
@@ -383,21 +412,19 @@ def register_read_tools(
 
         matches: list[dict[str, Any]] = []
         engine = "python"
+        timed_out = False
         rg_exe = shutil.which("rg")
 
         if rg_exe:
             engine = "rg"
             argv = [
                 rg_exe,
+                "--json",
                 "--fixed-strings",
-                "--line-number",
-                "--no-heading",
-                "--color",
-                "never",
                 "--max-filesize",
                 "2M",
                 "--max-count",
-                str(limit),
+                str(probe_limit),
             ]
             if not case_sensitive:
                 argv.append("--ignore-case")
@@ -416,32 +443,37 @@ def register_read_tools(
                     errors="replace",
                 )
                 assert proc.stdout is not None
+
+                def _kill_on_timeout() -> None:
+                    nonlocal timed_out
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+                timer = threading.Timer(30.0, _kill_on_timeout)
+                timer.daemon = True
+                timer.start()
                 try:
                     for raw_line in proc.stdout:
-                        if len(matches) >= limit:
+                        if len(matches) >= probe_limit:
                             proc.terminate()
                             break
-                        raw_line = raw_line.rstrip("\r\n")
-                        if target.abs_path.is_file():
-                            parts = raw_line.split(":", 1)
-                            if len(parts) != 2 or not parts[0].isdigit():
-                                continue
-                            file_abs = target.abs_path
-                            line_no = int(parts[0])
-                            snippet = parts[1]
-                        else:
-                            rest = raw_line
-                            prefix = ""
-                            if len(rest) >= 2 and rest[1] == ":":
-                                prefix = rest[:2]
-                                rest = rest[2:]
-                            parts = rest.split(":", 2)
-                            if len(parts) != 3 or not parts[1].isdigit():
-                                continue
-                            file_abs = Path(prefix + parts[0])
-                            line_no = int(parts[1])
-                            snippet = parts[2]
-
+                        try:
+                            event = json.loads(raw_line)
+                        except json.JSONDecodeError:
+                            continue
+                        if event.get("type") != "match":
+                            continue
+                        data = event.get("data") or {}
+                        path_obj = data.get("path") or {}
+                        path_text = path_obj.get("text")
+                        if not path_text:
+                            continue
+                        file_abs = Path(_strip_win_extended_prefix(path_text))
+                        if not file_abs.is_absolute():
+                            file_abs = (target.abs_path.parent / file_abs).resolve()
                         if not guard.is_abs_contained(target.root_abs, file_abs):
                             continue
                         try:
@@ -451,8 +483,11 @@ def register_read_tools(
                         rel_parts = [p for p in rel_str.split("/") if p and p != "."]
                         if ".." in rel_parts or guard.is_rel_denied(rel_parts, for_write=False):
                             continue
+                        line_no = int(data.get("line_number") or 0)
+                        snippet = str((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
                         matches.append({"path": rel_str, "line": line_no, "text": snippet[:300]})
                 finally:
+                    timer.cancel()
                     proc.stdout.close()
                     try:
                         proc.wait(timeout=5)
@@ -493,7 +528,7 @@ def register_read_tools(
                         candidates.append(f_abs)
 
             for f_abs in candidates:
-                if len(matches) >= limit:
+                if len(matches) >= probe_limit:
                     break
                 try:
                     if f_abs.stat().st_size > 2 * 1024 * 1024:
@@ -507,17 +542,20 @@ def register_read_tools(
                             hay = line if case_sensitive else line.lower()
                             if needle in hay:
                                 matches.append({"path": rel_str, "line": idx, "text": line.rstrip("\r\n")[:300]})
-                                if len(matches) >= limit:
+                                if len(matches) >= probe_limit:
                                     break
                 except OSError:
                     continue
+
+        truncated = len(matches) > limit or timed_out
+        matches = matches[:limit]
 
         audit.record(
             event_type="tool_call",
             action="search_text",
             status="ok",
             target=f"{root_id}:{target.rel_posix or '.'}",
-            detail={"engine": engine, "matches": len(matches), "query_len": len(query)},
+            detail={"engine": engine, "matches": len(matches), "truncated": truncated, "timed_out": timed_out},
         )
         return json.dumps(
             {
@@ -525,7 +563,8 @@ def register_read_tools(
                 "path": target.rel_posix or ".",
                 "engine": engine,
                 "matches": matches,
-                "truncated": len(matches) >= limit,
+                "truncated": truncated,
+                "timed_out": timed_out,
             },
             ensure_ascii=False,
             indent=2,

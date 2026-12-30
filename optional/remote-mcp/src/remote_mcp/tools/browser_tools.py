@@ -1,11 +1,12 @@
 """Tier 2 optional browser tool (ego-browser) with hardened SSRF guard and burn-after-reading cleanup.
 
-Hardening (H4):
-- Enforces `ip.is_global` AND explicitly blocks RFC 6598 CGNAT / Tailscale (`100.64.0.0/10`)
-  as well as IPv4-mapped IPv6 addresses.
+Hardening (R2-H1):
+- Enforces full non-public negation set AND `ip.is_global`.
+- Explicitly blocks RFC 6598 CGNAT/Tailscale (`100.64.0.0/10`), Tailscale IPv6 (`fd7a:115c:a1e0::/48`),
+  NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), IPv4-compatible IPv6 (`::/96`), and IPv4-mapped IPv6.
 - Blocks internal host suffixes (.ts.net, .local, .internal, .lan, .home.arpa).
-- Supports optional `allowed_domains` allowlist and enforces `max_url_length` to curb exfiltration.
-- Re-validates the final post-redirect `page.url` before returning text (mitigates 302-to-internal SSRF).
+- Requires non-empty `allowed_domains` when enabled and enforces `max_url_length`.
+- Re-validates the final post-redirect `page.url` before returning text.
 """
 
 from __future__ import annotations
@@ -28,18 +29,39 @@ from remote_mcp.security.path_guard import PathGuard, PathGuardError
 
 CGNAT_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+NAT64_WELL_KNOWN_NET = ipaddress.ip_network("64:ff9b::/96")
+NAT64_LOCAL_NET = ipaddress.ip_network("64:ff9b:1::/48")
+IPV4_COMPAT_IPV6_NET = ipaddress.ip_network("::/96")
+
 BLOCKED_HOST_SUFFIXES = (".ts.net", ".local", ".internal", ".lan", ".home.arpa", ".localhost")
 
 
 def _check_ip_public(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, host: str) -> None:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        # Always block NAT64 and deprecated IPv4-compatible IPv6 prefixes (R2-H1)
+        if ip_obj in NAT64_WELL_KNOWN_NET or ip_obj in NAT64_LOCAL_NET:
+            raise ValueError(f"Blocked NAT64 IPv6 address ({ip_obj}) for host '{host}' (SSRF protection).")
+        if ip_obj in IPV4_COMPAT_IPV6_NET:
+            raise ValueError(f"Blocked IPv4-compatible IPv6 address ({ip_obj}) for host '{host}' (SSRF protection).")
+        if ip_obj in TAILSCALE_IPV6_NET:
+            raise ValueError(f"Blocked Tailscale IPv6 address ({ip_obj}) for host '{host}' (SSRF protection).")
+        if ip_obj.ipv4_mapped is not None:
+            _check_ip_public(ip_obj.ipv4_mapped, host)
+            return
+
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in CGNAT_TAILSCALE_NET:
         raise ValueError(f"Blocked CGNAT/Tailscale IP address ({ip_obj}) for host '{host}' (SSRF protection).")
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in TAILSCALE_IPV6_NET:
-        raise ValueError(f"Blocked Tailscale IPv6 address ({ip_obj}) for host '{host}' (SSRF protection).")
-    if not ip_obj.is_global:
-        raise ValueError(f"Blocked non-global IP address ({ip_obj}) for host '{host}' (SSRF protection).")
+
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or (not ip_obj.is_global)
+    ):
+        raise ValueError(f"Blocked non-public IP address ({ip_obj}) for host '{host}' (SSRF protection).")
 
 
 def _host_matches_allowlist(host: str, allowed_domains: list[str]) -> bool:
@@ -73,8 +95,9 @@ def validate_public_web_url(
     if host in ("localhost", "localhost.localdomain") or any(host.endswith(suf) for suf in BLOCKED_HOST_SUFFIXES):
         raise ValueError(f"Blocked internal/local hostname: {host}")
 
-    if allowed_domains and not _host_matches_allowlist(host, allowed_domains):
-        raise ValueError(f"Hostname '{host}' is not in configured browser_tools.allowed_domains.")
+    if allowed_domains is not None and len(allowed_domains) > 0:
+        if not _host_matches_allowlist(host, allowed_domains):
+            raise ValueError(f"Hostname '{host}' is not in configured browser_tools.allowed_domains.")
 
     # Direct IP literal check before DNS lookup
     try:
@@ -114,7 +137,7 @@ def register_browser_tools(
 
     @mcp.tool()
     def fetch_web(url: str, wait_ms: int = 2500) -> str:
-        """Fetch rendered visible text from a public web page via local ego-browser.
+        """Fetch rendered visible text from an allowlisted public web page via local ego-browser.
 
         Automatically closes the isolated task space and deletes temporary files after reading.
         """
@@ -126,6 +149,15 @@ def register_browser_tools(
             )
 
         bcfg = config.browser_tools
+        if not bcfg.allowed_domains:
+            return json.dumps(
+                {
+                    "error": "ALLOWLIST_REQUIRED",
+                    "message": "browser_tools.allowed_domains must contain at least one allowed domain.",
+                },
+                ensure_ascii=False,
+            )
+
         wait_ms = max(500, min(wait_ms, 10000))
         try:
             safe_url = validate_public_web_url(
@@ -192,7 +224,6 @@ def register_browser_tools(
                 raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "ego-browser fetch failed")
             fetched = json.loads(out_path.read_text(encoding="utf-8", errors="replace"))
             final_url = str(fetched.get("finalUrl") or safe_url)
-            # Re-validate post-redirect destination to block 302-to-internal SSRF (H4)
             validate_public_web_url(
                 final_url,
                 allowed_domains=bcfg.allowed_domains,

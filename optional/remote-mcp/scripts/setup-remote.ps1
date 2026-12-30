@@ -15,6 +15,7 @@ param(
     [int]$Port = 8787,
     [switch]$EnableTotp,
     [switch]$EnableBrowser,
+    [string[]]$BrowserAllowedDomains = @(),
     [switch]$EnableTier3SafeCmd,
     [switch]$SkipVenvSync,
     [switch]$NonInteractive,
@@ -179,11 +180,38 @@ if ($EnableTotp) {
 Write-Host "`n[4/5] Writing private runtime config..." -ForegroundColor Cyan
 $hasEgo = Test-Cli "ego-browser"
 if ((-not $EnableBrowser) -and $hasEgo -and (-not $NonInteractive)) {
-    $ansBrowser = Read-Host "ego-browser detected. Enable fetch_web remote tool (recommend setting allowed_domains)? [y/N]"
+    $ansBrowser = Read-Host "ego-browser detected. Enable fetch_web remote tool (requires explicit allowed_domains)? [y/N]"
     if ($ansBrowser -match '^(y|yes)$') {
         $EnableBrowser = $true
     }
 }
+
+$resolvedBrowserDomains = @()
+foreach ($rawDom in $BrowserAllowedDomains) {
+    foreach ($part in ($rawDom -split ',')) {
+        $trimmed = $part.Trim().ToLower().TrimStart('.')
+        if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+            $resolvedBrowserDomains += $trimmed
+        }
+    }
+}
+
+if ($EnableBrowser -and $resolvedBrowserDomains.Count -eq 0) {
+    if ($NonInteractive) {
+        throw "When -EnableBrowser is set in -NonInteractive mode, pass -BrowserAllowedDomains (e.g. 'example.com,docs.python.org')."
+    }
+    $ansDomains = Read-Host "Enter comma-separated allowed domains for fetch_web (required, e.g. example.com,docs.python.org)"
+    foreach ($part in ($ansDomains -split ',')) {
+        $trimmed = $part.Trim().ToLower().TrimStart('.')
+        if (-not [string]::IsNullOrWhiteSpace($trimmed)) {
+            $resolvedBrowserDomains += $trimmed
+        }
+    }
+    if ($resolvedBrowserDomains.Count -eq 0) {
+        throw "enable_tier2_browser requires at least one valid domain in allowed_domains."
+    }
+}
+
 if ((-not $EnableTier3SafeCmd) -and (-not $NonInteractive)) {
     Write-Host "  [WARNING] Tier 3 executes local preset commands under your Windows user account." -ForegroundColor Yellow
     Write-Host "            Only keep strictly read-only presets (e.g. git_status); never add code runners like pytest on rw roots." -ForegroundColor Yellow
@@ -192,6 +220,20 @@ if ((-not $EnableTier3SafeCmd) -and (-not $NonInteractive)) {
         $EnableTier3SafeCmd = $true
     }
 }
+
+# Create private runtime directory and tighten SID-based NTFS ACL BEFORE writing secrets/config (R2-L2)
+if (-not (Test-Path -LiteralPath $DataDir)) {
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+}
+try {
+    $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($currentSid) {
+        & icacls.exe $DataDir /inheritance:r /grant:r "*${currentSid}:(OI)(CI)F" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "  -> [OK] Tightened NTFS ACL on $DataDir (current user SID only)." -ForegroundColor Green
+        }
+    }
+} catch {}
 
 if ((Test-Path -LiteralPath $ConfigPath -PathType Leaf) -and (-not $Force)) {
     if ($NonInteractive) {
@@ -243,6 +285,7 @@ $cfgObj = [ordered]@{
         max_registered_clients = 20
         dcr_unused_client_ttl_seconds = 1800
         dcr_rate_limit_per_hour = 15
+        max_pending_auth = 100
         allowed_redirect_uri_prefixes = @(
             "https://oauth-redirect.googleusercontent.com/r/",
             "https://vertexaisearch.cloud.google.com/oauth-redirect"
@@ -254,7 +297,8 @@ $cfgObj = [ordered]@{
             id = "workspace"
             path = $WorkspacePath
             mode = "rw"
-            description = "Default fake-agent workspace (inbox/outbox/skills; manuals & scripts are write-protected)"
+            allow_code_write = $false
+            description = "Default fake-agent workspace (inbox/outbox/skills; manuals & code/scripts are write-protected)"
         }
     )
     security = [ordered]@{
@@ -284,7 +328,7 @@ $cfgObj = [ordered]@{
         timeout_seconds = 45
         max_text_chars = 30000
         max_url_length = 1024
-        allowed_domains = @()
+        allowed_domains = $resolvedBrowserDomains
     }
     safe_commands = [ordered]@{
         timeout_seconds = 60
@@ -310,17 +354,6 @@ $jsonText = $cfgObj | ConvertTo-Json -Depth 10
 Write-Utf8NoBom $ConfigPath ($jsonText + "`r`n")
 Write-Host "  -> [OK] Config written to: $ConfigPath" -ForegroundColor Green
 
-# Tighten NTFS permissions on private runtime directory to current user only (M11)
-try {
-    $currentUser = if ($env:USERDOMAIN) { "$($env:USERDOMAIN)\$($env:USERNAME)" } else { $env:USERNAME }
-    if ($currentUser) {
-        & icacls.exe $DataDir /inheritance:r /grant:r "${currentUser}:(OI)(CI)F" 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "  -> [OK] Tightened NTFS ACL on $DataDir (current user only)." -ForegroundColor Green
-        }
-    }
-} catch {}
-
 # [5/5] Validate config
 Write-Host "`n[5/5] Validating configuration..." -ForegroundColor Cyan
 & $VenvPython -m remote_mcp.cli check-config --config $ConfigPath
@@ -336,7 +369,9 @@ Write-Host "       - Tailscale  : tailscale funnel --bg $Port"
 Write-Host "       - Cloudflare : cloudflared tunnel run gemini-remote-mcp"
 Write-Host "  3. Bind in Gemini     : https://gemini.google.com/customize/connectors -> + Custom"
 Write-Host "       Server URL       : $PublicBaseUrl/mcp"
-Write-Host "  4. Lock DCR right after binding (RECOMMENDED):"
+Write-Host "  4. Lock DCR right after binding (RECOMMENDED, then restart server):"
 Write-Host "       .\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration"
+Write-Host "       powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1"
+Write-Host "       powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1"
 Write-Host "  5. Emergency stop     : powershell -ExecutionPolicy Bypass -File .\scripts\stop-remote.ps1 -StopTunnel -RevokeAllTokens"
 Write-Host "============================================================`n" -ForegroundColor DarkCyan

@@ -71,7 +71,7 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         return self._audit
 
     def is_redirect_uri_allowed(self, uri: str) -> bool:
-        """Strictly allow only whitelisted redirect URI prefixes (blocks open redirects)."""
+        """Strictly validate scheme + netloc + path boundary against allowlist (R2-M6)."""
         raw = uri.strip()
         parsed = urlparse(raw)
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
@@ -80,12 +80,27 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             return False
         if ".." in parsed.path.split("/"):
             return False
+
+        cand_scheme = parsed.scheme.lower()
+        cand_netloc = parsed.netloc.lower()
+        cand_path = parsed.path or "/"
+
         for prefix in self._config.auth.allowed_redirect_uri_prefixes:
             p = prefix.strip()
             if not p:
                 continue
-            if raw.startswith(p):
-                return True
+            p_parsed = urlparse(p)
+            if p_parsed.scheme.lower() != cand_scheme:
+                continue
+            if p_parsed.netloc.lower() != cand_netloc:
+                continue
+            p_path = p_parsed.path or "/"
+            if p_path.endswith("/"):
+                if cand_path.startswith(p_path):
+                    return True
+            else:
+                if cand_path == p_path or cand_path.startswith(p_path + "/"):
+                    return True
         return False
 
     def _validate_resource(self, resource: str | None) -> str:
@@ -120,21 +135,7 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
                 error_description="Dynamic client registration is disabled.",
             )
 
-        # Clean up expired unused DCR clients first to prevent slot exhaustion DoS (H5)
-        self._store.purge_expired(unused_client_ttl=self._config.auth.dcr_unused_client_ttl_seconds)
-
-        if not self._store.check_and_record_dcr_rate(self._config.auth.dcr_rate_limit_per_hour):
-            self._audit.record(
-                event_type="security_block",
-                action="register_client",
-                status="denied",
-                detail={"reason": "dcr_rate_limited"},
-            )
-            raise RegistrationError(
-                error="invalid_client_metadata",
-                error_description="Dynamic client registration rate limit exceeded; try again later.",
-            )
-
+        # Validate redirect_uris BEFORE consuming DCR rate-limit budget (R2-M6)
         if not client_info.redirect_uris:
             raise RegistrationError(
                 error="invalid_redirect_uri",
@@ -155,6 +156,9 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
                     error_description=f"Redirect URI is not in server allowlist: {uri}",
                 )
 
+        # Clean up expired never-authorized DCR clients before enforcing slot & rate limits
+        self._store.purge_expired(unused_client_ttl=self._config.auth.dcr_unused_client_ttl_seconds)
+
         if self._store.count_clients() >= self._config.auth.max_registered_clients:
             self._audit.record(
                 event_type="security_block",
@@ -167,7 +171,18 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
                 error_description="Maximum number of registered OAuth clients reached.",
             )
 
-        # Normalize allowed scope for newly registered clients
+        if not self._store.check_and_record_dcr_rate(self._config.auth.dcr_rate_limit_per_hour):
+            self._audit.record(
+                event_type="security_block",
+                action="register_client",
+                status="denied",
+                detail={"reason": "dcr_rate_limited"},
+            )
+            raise RegistrationError(
+                error="invalid_client_metadata",
+                error_description="Dynamic client registration rate limit exceeded; try again later.",
+            )
+
         client_info.scope = DEFAULT_SCOPE
         assert client_info.client_id is not None
         self._store.save_client(client_info.client_id, client_info.model_dump(mode="json"))
@@ -198,6 +213,21 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             )
 
         bound_resource = self._validate_resource(params.resource)
+
+        # Bound live pending_auth rows to prevent table flooding (R2-M6)
+        if self._store.count_pending_auth() >= self._config.auth.max_pending_auth:
+            self._audit.record(
+                event_type="security_block",
+                action="authorize",
+                status="denied",
+                client_id=client.client_id or "",
+                detail={"reason": "max_pending_auth_reached"},
+            )
+            raise AuthorizeError(
+                error="temporarily_unavailable",
+                error_description="Too many pending authorization requests; please retry shortly.",
+            )
+
         scopes = params.scopes or [DEFAULT_SCOPE]
 
         request_id = secrets.token_urlsafe(24)
@@ -345,7 +375,6 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             return None
         stored = self._store.get_refresh_token(client.client_id, refresh_token)
         if stored is None:
-            # M3: Detect refresh token replay and revoke the entire token family immediately
             replayed_family = self._store.detect_and_revoke_replayed_refresh(refresh_token)
             if replayed_family is not None:
                 self._audit.record(

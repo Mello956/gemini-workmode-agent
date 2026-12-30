@@ -30,7 +30,7 @@ flowchart LR
    - 运行态配置、数据库与日志存在 `%LOCALAPPDATA%\gemini-workmode-remote\`（并收紧 NTFS ACL 仅当前用户可读），与 Git 仓库完全隔离。
 2. **三档权限分级控制**：
    - **Tier 1 只读检索（默认开）**：`bootstrap_workspace`（1 次调用自动挂载 `GEMINI.md` 含完整性哈希 + `skills/` 清单 + `inbox/` 文件列表）、`list_roots`、`list_files`、`read_file`、`search_text`。硬封死 `..` 路径穿越、符号链接与 Windows Junction 逃逸、NTFS 备用数据流、任意深度嵌套 `.git/config` 与 `.git/hooks`、以及 `.env*`/`*.env`/`*.pem`/`*.key`/`*secret*`/`*password*`/`*token*`/`service-account*.json`/`terraform.tfstate*`/`*.db` 等敏感文件。
-   - **Tier 2 可控写入与原子工具（默认开）**：`write_file`、`edit_file`（保留 CRLF/LF、捕获非 UTF-8 编码、支持 `expected_sha256` 乐观锁、写限流；**远程禁止改写 `GEMINI.md`/`AGENTS.md`/`CLAUDE.md`/`skills/`/`.git/`/`.vscode/`/`.agents/`/`conftest.py` 与 `.ps1`/`.bat`/`.cmd` 等自动执行入口**；覆写前强制备份到 `.backups\<timestamp>\` 并自动保留最近 50 份）；`convert_doc`（输出严格限定在 `outbox/` 且固定后缀、`pandoc --sandbox`、`soffice` 独立临时 profile、返回带不可信数据标记）；可选 `fetch_web`（封装 `ego-browser`，强制 `ip.is_global` + 封死 Tailscale `100.64.0.0/10`、`.ts.net` 等内网后缀 + 跳转后二次校验 + 可选域名白名单 + 阅后即焚，默认关）。
+   - **Tier 2 可控写入与原子工具（默认开）**：`write_file`、`edit_file`（保留 CRLF/LF、捕获非 UTF-8 编码、与 `read_file` 的 `sha256` 构成乐观锁闭环、共享写限流；按目录 `allow_code_write` 分级，默认 `workspace` 为 `false` 禁写代码/脚本，独立代码库可按需设为 `true`；全局始终禁写 `GEMINI.md`/`AGENTS.md`/`CLAUDE.md`/`skills/`/`.git/`/IDE 目录、零点击 NTLM 文件如 `*.scf`/`*.library-ms`/`*.url`/`desktop.ini` 及 `sitecustomize.py`/`*.pth`/`conftest.py`；覆写前强制备份到 `.backups/` 并自动保留最近 50 份）；`convert_doc`（输出严格限定在 `outbox/` 且固定后缀、原子二进制写、清洗子进程环境变量、`pandoc --sandbox`、`soffice` 独立临时 profile、返回带不可信数据标记）；可选 `fetch_web`（开启时强制要求配置 `browser_tools.allowed_domains` 域名白名单，封死 Tailscale `100.64.0.0/10`、NAT64 `64:ff9b::/96`、IPv4 兼容 `::/96` 等全部非公网地址 + 跳转后二次校验 + 阅后即焚，默认关）。
    - **Tier 3 受控命令（默认关闭）**：`list_safe_commands`、`run_safe_command`。绝不暴露任意 Shell，默认仅提供只读 `git_status` / `git_diff_stat` 预设（**不内置 `pytest` 等任意代码执行器**），启动前解析绝对可执行路径（`shell=False`、60 秒超时、剥离敏感环境变量）。
 3. **1 秒物理急停与多份轮转审计**：
    - 每次登录、工具调用、越界拦截都会写入 `audit.jsonl`（保留最近 5 份轮转、自动脱敏密码/Token/URL query 参数）；
@@ -38,8 +38,8 @@ flowchart LR
 
 ### 上线前安全必做项
 - 公网暴露时**强烈建议开启 6 位 TOTP 动态验证码**；
-- 在 Gemini 网页端完成绑定后，立即执行 `.\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration` 关闭动态客户端注册（重绑时可 `--unlock`）；
-- 若开启 `fetch_web`，请在 `config.json` 中配置 `browser_tools.allowed_domains` 域名白名单，降低被提示词注入经 URL 外传数据的风险；
+- 在 Gemini 网页端完成绑定后，立即执行 `.\.venv\Scripts\python.exe -m remote_mcp.cli lock-registration` 并**重启服务**关闭动态客户端注册（重绑时可 `--unlock` 后重启）；
+- 若开启 `fetch_web`（`enable_tier2_browser: true`），配置校验**强制要求**在 `browser_tools.allowed_domains` 填入至少一个允许域名；
 - 若开启 Tier 3 预设命令，切勿在可写（`rw`）目录上配置 `pytest`、`npm test` 等会执行仓库代码的预设。
 
 ---
@@ -72,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1
 powershell -ExecutionPolicy Bypass -File .\scripts\start-remote.ps1 -Foreground
 ```
 
-验证本机存活（应返回 `{"status":"ok","version":"2.0.0"}`）：
+验证本机存活（应返回 `{"status":"ok"}`）：
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8787/healthz
@@ -159,7 +159,7 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 ## 运行自动化测试
 
 ```powershell
-# Python 安全、备份、OAuth 2.1 与 MCP 端到端测试（83 项）
+# Python 安全、备份、OAuth 2.1 与 MCP 端到端测试（122 项）
 .\.venv\Scripts\python.exe -m pytest -v
 
 # Windows 运维脚本与 1 秒急停实测

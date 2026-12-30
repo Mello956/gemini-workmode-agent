@@ -4,7 +4,9 @@ Security properties:
 - Authorization codes, access tokens, and refresh tokens are stored as SHA-256 digests only.
 - Refresh token rotation revokes the previous refresh token atomically AND records it so
   replaying an already-rotated refresh token revokes the entire token family (M3).
-- Unused dynamically registered clients expire automatically (H5) and DCR is rate-limited.
+- `oauth_clients.ever_authorized` protects previously bound clients from cleanup even after
+  `revoke-all` or 30-day token expiry (prevents lockout under locked DCR, R2-H3).
+- `pending_auth.failures` invalidates a single authorization request after max failures (R2-H2).
 - TOTP time steps are recorded to prevent replay within the validity window (H6).
 """
 
@@ -37,6 +39,7 @@ class PendingAuthRequest:
     code_challenge: str
     resource: str | None
     expires_at: float
+    failures: int = 0
 
 
 @dataclass(frozen=True)
@@ -79,6 +82,11 @@ class OAuthStore:
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
+    def _ensure_column(self, conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
             conn.executescript(
@@ -86,7 +94,8 @@ class OAuthStore:
                 CREATE TABLE IF NOT EXISTS oauth_clients (
                     client_id TEXT PRIMARY KEY,
                     client_json TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    ever_authorized INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS dcr_events (
@@ -105,7 +114,8 @@ class OAuthStore:
                     scopes_json TEXT NOT NULL,
                     code_challenge TEXT NOT NULL,
                     resource TEXT,
-                    expires_at REAL NOT NULL
+                    expires_at REAL NOT NULL,
+                    failures INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS auth_codes (
@@ -159,6 +169,22 @@ class OAuthStore:
                 );
                 """
             )
+            # Forward-compatible migrations for existing SQLite databases (R2-H2 & R2-H3)
+            self._ensure_column(conn, "oauth_clients", "ever_authorized", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(conn, "pending_auth", "failures", "INTEGER NOT NULL DEFAULT 0")
+            # Backfill ever_authorized for clients that already have tokens or auth codes
+            conn.execute(
+                """
+                UPDATE oauth_clients
+                SET ever_authorized = 1
+                WHERE ever_authorized = 0
+                  AND (
+                    client_id IN (SELECT DISTINCT client_id FROM access_tokens)
+                    OR client_id IN (SELECT DISTINCT client_id FROM refresh_tokens)
+                    OR client_id IN (SELECT DISTINCT client_id FROM auth_codes)
+                  )
+                """
+            )
 
     def purge_expired(self, now: float | None = None, *, unused_client_ttl: int = 1800) -> None:
         ts = time.time() if now is None else now
@@ -170,17 +196,17 @@ class OAuthStore:
             conn.execute("DELETE FROM dcr_events WHERE ts <= ?", (ts - 3600.0,))
             conn.execute("DELETE FROM totp_used_steps WHERE used_at <= ?", (ts - 300.0,))
             conn.execute("DELETE FROM rotated_refresh_tokens WHERE rotated_at <= ?", (ts - 86400.0 * 30,))
-            # Clean up stale login attempt buckets older than 24h and not currently locked
             conn.execute(
                 "DELETE FROM login_attempts WHERE updated_at <= ? AND locked_until <= ?",
                 (ts - 86400.0, ts),
             )
-            # Expire dynamically registered clients that were never bound to any token/code
+            # Only delete dynamically registered clients that were NEVER authorized (R2-H3)
             cutoff = ts - float(unused_client_ttl)
             conn.execute(
                 """
                 DELETE FROM oauth_clients
-                WHERE created_at <= ?
+                WHERE ever_authorized = 0
+                  AND created_at <= ?
                   AND client_id NOT IN (SELECT DISTINCT client_id FROM access_tokens)
                   AND client_id NOT IN (SELECT DISTINCT client_id FROM refresh_tokens)
                   AND client_id NOT IN (SELECT DISTINCT client_id FROM auth_codes)
@@ -210,10 +236,19 @@ class OAuthStore:
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO oauth_clients (client_id, client_json, created_at)
-                VALUES (?, ?, ?)
+                INSERT INTO oauth_clients (client_id, client_json, created_at, ever_authorized)
+                VALUES (?, ?, ?, 0)
+                ON CONFLICT(client_id) DO UPDATE SET
+                    client_json = excluded.client_json
                 """,
                 (client_id, json.dumps(client_data), time.time()),
+            )
+
+    def mark_client_authorized(self, client_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE oauth_clients SET ever_authorized = 1 WHERE client_id = ?",
+                (client_id,),
             )
 
     def get_client(self, client_id: str) -> dict[str, Any] | None:
@@ -227,6 +262,12 @@ class OAuthStore:
             return json.loads(row["client_json"])
 
     # --- Pending authorization requests ---
+    def count_pending_auth(self) -> int:
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM pending_auth WHERE expires_at > ?", (now,)).fetchone()
+            return int(row["cnt"]) if row else 0
+
     def save_pending_auth(self, req: PendingAuthRequest) -> None:
         with self._lock, self._connect() as conn:
             conn.execute(
@@ -234,8 +275,8 @@ class OAuthStore:
                 INSERT OR REPLACE INTO pending_auth (
                     request_id, csrf_token, client_id, client_name,
                     redirect_uri, redirect_uri_explicit, state,
-                    scopes_json, code_challenge, resource, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    scopes_json, code_challenge, resource, expires_at, failures
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     req.request_id,
@@ -249,6 +290,7 @@ class OAuthStore:
                     req.code_challenge,
                     req.resource,
                     req.expires_at,
+                    req.failures,
                 ),
             )
 
@@ -276,7 +318,27 @@ class OAuthStore:
                 code_challenge=row["code_challenge"],
                 resource=row["resource"],
                 expires_at=float(row["expires_at"]),
+                failures=int(row["failures"]),
             )
+
+    def increment_pending_failure(self, request_id: str, *, max_failures: int) -> tuple[int, bool]:
+        """Increment failure count for a single req_id and delete it once max_failures is reached (R2-H2)."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT failures FROM pending_auth WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            if not row:
+                return (max_failures, True)
+            new_count = int(row["failures"]) + 1
+            if new_count >= max_failures:
+                conn.execute("DELETE FROM pending_auth WHERE request_id = ?", (request_id,))
+                return (new_count, True)
+            conn.execute(
+                "UPDATE pending_auth SET failures = ? WHERE request_id = ?",
+                (new_count, request_id),
+            )
+            return (new_count, False)
 
     def consume_pending_auth(self, request_id: str) -> PendingAuthRequest | None:
         now = time.time()
@@ -302,6 +364,7 @@ class OAuthStore:
                 code_challenge=row["code_challenge"],
                 resource=row["resource"],
                 expires_at=float(row["expires_at"]),
+                failures=int(row["failures"]),
             )
 
     # --- Authorization codes ---
@@ -326,6 +389,7 @@ class OAuthStore:
                     item.expires_at,
                 ),
             )
+            conn.execute("UPDATE oauth_clients SET ever_authorized = 1 WHERE client_id = ?", (item.client_id,))
 
     def get_auth_code(self, client_id: str, raw_code: str) -> StoredAuthCode | None:
         now = time.time()
@@ -388,6 +452,7 @@ class OAuthStore:
                 """,
                 (sha256_hex(raw_refresh_token), family_id, client_id, scopes_json, resource, subject, refresh_expires_at),
             )
+            conn.execute("UPDATE oauth_clients SET ever_authorized = 1 WHERE client_id = ?", (client_id,))
 
     def get_access_token(self, raw_token: str) -> StoredToken | None:
         now = int(time.time())
