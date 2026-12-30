@@ -2,20 +2,35 @@
 
 **简体中文** 👉 [README.md](./README.md) | **License**: [MIT](./LICENSE) | **Platform**: Windows First (macOS / Linux Manual Compatible)
 
-> **No wrappers, no token scraping — runs directly on the official client's native Work Mode**: Turn official **Gemini Desktop Work Mode** (and any other local-folder-capable AI desktop client) into a safe, capable local Agent equipped with **environment awareness, on-demand Skills, real browser automation, and 3-layer security guardrails**.
+> **No wrappers, no token scraping — runs directly on the official client's native Work Mode**: Configure official **Gemini Desktop Work Mode** (and other local-folder-capable AI desktop clients) into a structured local workspace with **environment awareness, on-demand Skills, optional browser automation, and prompt-level safety rules**.
+
+---
+
+## Example Task
+
+Drop two PDF vendor quotes into `D:\_AI-Workspace\workspace\inbox\`, select `D:\_AI-Workspace` in Gemini Desktop Work Mode, and send:
+
+```text
+@fake-agent Read the two PDF quotes in inbox, compare unit prices and lead times, and save a Markdown comparison table to outbox.
+```
+
+Workflow steps:
+1. The client reads `GEMINI.md` in the workspace root, identifies a document task, and loads `skills/doc-office.md` on demand;
+2. It requests permission to run local `pdftotext` on the two PDFs (you review and approve the command prompt) and treats extracted text as untrusted data;
+3. It writes the comparison table as UTF-8 (without BOM) into `D:\_AI-Workspace\workspace\outbox\`, leaving original files in `inbox\` untouched.
 
 ---
 
 ## Why `fake-agent`?
 
-Users love the idea of turning their official Gemini Desktop client into a lightweight local coding & productivity Agent (an "Antigravity-lite" workflow), but quickly run into serious friction or account safety traps:
+Users often want their official Gemini Desktop client to read/write local files, run scripts, convert Office/PDF documents, or automate web pages, while avoiding common friction and account compliance risks:
 
 | Approach | Raw Official Client (Default Work Mode) | Unofficial Wrappers / OAuth Proxies | `gemini-workmode-agent` (`fake-agent`) |
 | :--- | :--- | :--- | :--- |
 | **Compliance & Approach** | Native official | **High Risk** (Scraping/forwarding OAuth tokens violates TOS) | **No wrappers, no token extraction** — runs natively on official Work Mode |
-| **UI Freeze / Deadlock** | Interactive choice cards (e.g. `/grill me`) often fail to render and **permanently deadlock the chat** | Varies | **Anti-Freeze Guardrail**: Enforces plain-text numbered questions, eliminating card deadlocks |
-| **Windows Ergonomics** | PowerShell 5.1 `>` / `Out-File` corrupts UTF-8 scripts & `&&` throws syntax errors | Varies | **Windows-Native Fixes**: Enforces BOM-free UTF-8 file APIs + auto-discovers installed CLIs |
-| **Secret & Injection Safety** | Easily reads plaintext `.env` API keys into cloud chat; vulnerable to web prompt injection | High credential exposure risk | **3-Layer Defense**: Skips `.env*` values + Anti-Prompt-Injection + ephemeral browser cache |
+| **UI Freeze / Deadlock** | Interactive choice cards (e.g. `/grill me`) can fail to render and **stall the chat session** | Varies | **Plain-Text Prompt Rule**: Instructs numbered plain-text questions to avoid interactive card freezes |
+| **Windows Ergonomics** | PowerShell 5.1 `>` / `Out-File` corrupts UTF-8 scripts & `&&` throws syntax errors | Varies | **Windows Encoding Rules**: Instructs BOM-free UTF-8 file APIs + scans installed local CLIs |
+| **Secret & Injection Safety** | Can read plaintext `.env` keys into cloud chat; lacks anti-prompt-injection guidance | High credential exposure risk | **Prompt-Level Rules** (not an enforced sandbox): instructs skipping `.env*` values, treating external data as untrusted, and cleaning temp browser files |
 | **Multi-Client Portability** | Tied to a single setup | Locked to one wrapper | Generates `GEMINI.md` + `AGENTS.md` (optional `CLAUDE.md`) with graceful no-shell fallback |
 
 ---
@@ -56,7 +71,7 @@ Please install https://github.com/Mello956/gemini-workmode-agent for me:
 
 #### Step 1: Clone and run the 1-click installer
 
-Run in PowerShell (keep the git repo separate from your daily workspace folder so you never accidentally `git push` private files):
+Run in PowerShell (keep the git repo separate from your daily workspace folder to avoid accidentally running `git push` on private files):
 
 ```powershell
 git clone https://github.com/Mello956/gemini-workmode-agent.git
@@ -68,9 +83,11 @@ What `install.ps1` does automatically:
 1. Creates a top-sorted workspace directory (defaults to `D:\_AI-Workspace`, or `~\_AI-Workspace` if `D:\` is absent);
 2. **Scans your machine for installed CLI tools** (`uv`, `pnpm`, `rg`, `fd`, `gh`, `pandoc`, `pdftotext`, `soffice`, `ffmpeg`, `sqlite3`, etc.) and injects your real toolchain into the manual;
 3. Checks for optional `ego-browser` installation;
-4. Renders `GEMINI.md`, `AGENTS.md` (and optional `CLAUDE.md`), `skills/`, and `clean-tmp.ps1` in **UTF-8 without BOM** (`-NonInteractive` skips existing manuals by default; pass `-Force` to upgrade, which automatically backs up old files to `.backups\<yyyyMMdd-HHmmss>\`; files inside `inbox/` and `outbox/` are never touched);
-5. Optionally **pins the workspace to Windows Explorer Quick Access** for 1-click folder selection;
-6. **Copies your tailored launch instruction straight to the Windows Clipboard** (and saves a backup at `LAUNCH_PROMPT.txt`).
+4. Renders `GEMINI.md`, `AGENTS.md` (and optional `CLAUDE.md`), `skills/`, and `clean-tmp.ps1` in **UTF-8 without BOM** (personal files inside `inbox/` and `outbox/` are left untouched by the installer);
+5. Optionally **pins the workspace to Windows Explorer Quick Access** for folder selection;
+6. **Copies your tailored launch instruction to the Windows Clipboard** (and saves a copy at `LAUNCH_PROMPT.txt`).
+
+> **Upgrading Existing Workspaces**: After pulling updates, existing users should run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force` to refresh workspace manuals and skills. Note that `-Force` overwrites custom edits made inside `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, or `skills/`; existing files are backed up to `.backups\<yyyyMMdd-HHmmss>\` before overwriting.
 
 ### Step 2: Paste the launch instruction once in Gemini
 
@@ -104,8 +121,8 @@ Open your Gemini client and press `Ctrl+V` in either place:
 Want to securely read/write files, search code, or convert documents on your home PC directly from the **Gemini Web App or Mobile App** (no Antigravity dependency, zero token extraction)? Enable the standalone optional module **[optional/remote-mcp/README.md](./optional/remote-mcp/README.md)**:
 
 - **Official Custom Connectors Ready**: Built-in **OAuth 2.1 + PKCE (`S256`) + RFC 9728 / DCR** and **Streamable HTTP MCP** compatible with `gemini.google.com/customize/connectors`.
-- **Code-Enforced Hard Guardrails**: Per-root `ro`/`rw` permissions, symlink & traversal prevention, unbypassable `.env*`/secret denylist, mandatory `.backups/` snapshots before overwrites, and opt-in preset-only Tier 3 commands (disabled by default).
-- **Windows Ops Toolkit**: Interactive/non-interactive setup wizard, silent logon autostart, redacted JSONL audit log, and `stop-remote.ps1 -StopTunnel` 1-second emergency kill switch (Tailscale Funnel & Cloudflare Tunnel ready).
+- **Server-Side Access Controls**: Per-root `ro`/`rw` permissions, symlink & junction escape checks, `.env*`/secret & nested `.git` denylist, remote write protection on `GEMINI.md`/`skills/` and script entrypoints, `.backups/` snapshots before overwrites, and opt-in preset-only Tier 3 commands (disabled by default).
+- **Windows Ops Toolkit**: Unified `remote.ps1` controller for setup (with user-only NTFS ACLs), silent logon autostart, rotated JSONL audit log, `remote.ps1 lock` to disable DCR after binding, and `remote.ps1 stop -StopTunnel -RevokeAllTokens` emergency stop (Tailscale Funnel & Cloudflare Tunnel supported).
 
 ---
 
@@ -133,9 +150,11 @@ While purpose-built to solve Gemini Desktop Work Mode's pain points, the workspa
 
 ## Security Model & Best Practices
 
-1. **Folder Picker vs. Shell Execution**: Selecting only `_AI-Workspace` restricts the client's file picker, **but once you approve a local shell command**, that command runs under your OS user account (prompt instructions act as soft guardrails, not an OS kernel sandbox).
-2. **The 1-Second Approval Check**: Whenever your client prompts to run a command, take 1 second to verify it does **not** touch unauthorized sensitive paths (`~/.ssh`, browser profiles) or send unexpected `POST` payloads to unknown domains.
-3. **One-Click Temp Cleanup**: Run `clean-tmp.ps1` inside your workspace anytime to wipe all temporary files under `workspace\tmp-browser\`.
+Understand the actual boundary differences between Local Work Mode and the optional Remote MCP service:
+
+1. **Local Mode Relies on Prompt Rules, Not an Enforced Sandbox**: In local desktop Work Mode, directory boundaries and `.env` redaction rules inside `GEMINI.md` / `AGENTS.md` are **prompt-level instructions**, not an OS-level or code-enforced sandbox. Selecting only `_AI-Workspace` scopes the client's folder picker, **but once you approve a local shell command**, that command executes with your OS user account's full privileges (server-side path enforcement applies only to remote tool calls routed through `optional/remote-mcp/`).
+2. **Manual Command Review**: Whenever your desktop client prompts to execute a command, verify that it does **not** access unauthorized sensitive paths (`~/.ssh`, `AppData`, `.env`) or send data to unexpected external domains before approving.
+3. **Temp Cache Cleanup**: Run `clean-tmp.ps1` inside your workspace anytime to clear temporary files under `workspace\tmp-browser\`.
 
 ---
 
