@@ -40,6 +40,104 @@ function Write-Utf8File([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $Utf8NoBom)
 }
 
+function Test-PathUnderDirectory([string]$CandidatePath, [string]$BaseDirectory) {
+    $fullCandidate = [System.IO.Path]::GetFullPath($CandidatePath)
+    $fullBase = [System.IO.Path]::GetFullPath($BaseDirectory).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    return $fullCandidate.StartsWith($fullBase, [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Resolve-UniqueBackupRoot([string]$WorkspacePath) {
+    $backupsBase = Join-Path $WorkspacePath ".backups"
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $candidate = Join-Path $backupsBase $stamp
+    if (-not (Test-Path -LiteralPath $candidate)) {
+        return $candidate
+    }
+    $seq = 1
+    while ($true) {
+        $suffix = "{0:D2}" -f $seq
+        $candidate = Join-Path $backupsBase ("{0}-{1}" -f $stamp, $suffix)
+        if (-not (Test-Path -LiteralPath $candidate)) {
+            return $candidate
+        }
+        $seq++
+    }
+}
+
+function Write-ManagedFile([string]$Path, [string]$Content, [string]$RelativePath) {
+    if ([string]::IsNullOrWhiteSpace($RelativePath) -or [System.IO.Path]::IsPathRooted($RelativePath)) {
+        throw "Invalid relative path for managed file: '$RelativePath'"
+    }
+    if (-not (Test-PathUnderDirectory -CandidatePath $Path -BaseDirectory $TargetPath)) {
+        throw "Refusing to write outside workspace boundary: '$Path'"
+    }
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        throw "Target path is a directory, not a file: '$Path'"
+    }
+
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+        if ($NonInteractive -and (-not $Force)) {
+            Write-Host "  -> [SKIP] $Path (already exists; pass -Force to overwrite)" -ForegroundColor DarkYellow
+            return $false
+        }
+
+        $backupDest = Join-Path $script:BackupRoot $RelativePath
+        if (-not (Test-PathUnderDirectory -CandidatePath $backupDest -BaseDirectory $script:BackupRoot)) {
+            throw "Backup path escapes backup root directory: '$RelativePath' -> '$backupDest'"
+        }
+
+        if (-not $script:BackupDirInitialized) {
+            if (Test-Path -LiteralPath $script:BackupRoot -PathType Leaf) {
+                throw "Cannot create backup directory because a file exists at: '$($script:BackupRoot)'"
+            }
+            if (-not (Test-Path -LiteralPath $script:BackupRoot)) {
+                New-Item -ItemType Directory -Force -Path $script:BackupRoot -ErrorAction Stop | Out-Null
+            }
+            if (-not (Test-Path -LiteralPath $script:BackupRoot -PathType Container)) {
+                throw "Backup directory verification failed: '$($script:BackupRoot)'"
+            }
+            $script:BackupDirInitialized = $true
+        }
+
+        $backupParent = Split-Path -Parent $backupDest
+        if (Test-Path -LiteralPath $backupParent -PathType Leaf) {
+            throw "Cannot create backup subdirectory because a file exists at: '$backupParent'"
+        }
+        if (-not (Test-Path -LiteralPath $backupParent)) {
+            New-Item -ItemType Directory -Force -Path $backupParent -ErrorAction Stop | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $backupParent -PathType Container)) {
+            throw "Backup subdirectory verification failed: '$backupParent'"
+        }
+
+        Copy-Item -LiteralPath $Path -Destination $backupDest -Force -ErrorAction Stop
+        if (-not (Test-Path -LiteralPath $backupDest -PathType Leaf)) {
+            throw "Backup copy verification failed for '$Path' -> '$backupDest'"
+        }
+        $script:BackedUpFiles.Add([PSCustomObject]@{
+            RelativePath = $RelativePath
+            BackupPath   = $backupDest
+        })
+        Write-Host "  -> [BACKUP] $RelativePath -> $backupDest" -ForegroundColor DarkGray
+    }
+
+    try {
+        Write-Utf8File $Path $Content
+        $script:ModifiedFiles.Add($RelativePath)
+        Write-Host "  -> Wrote $Path" -ForegroundColor Gray
+        return $true
+    } catch {
+        Write-Host "  -> [ERROR] Failed to write '$RelativePath' ($Path): $($_.Exception.Message)" -ForegroundColor Red
+        if ($script:ModifiedFiles.Count -gt 0) {
+            Write-Host "  -> [TRACE] Already updated before failure: $($script:ModifiedFiles -join ', ')" -ForegroundColor Yellow
+        }
+        if ($script:BackedUpFiles.Count -gt 0) {
+            Write-Host "  -> [TRACE] Backups saved under: $($script:BackupRoot)" -ForegroundColor Yellow
+        }
+        throw
+    }
+}
+
 function Test-CliTool([string]$Name) {
     try {
         $cmd = Get-Command $Name -ErrorAction SilentlyContinue
@@ -59,7 +157,14 @@ Write-Host "============================================================" -Foreg
 # ------------------------------------------------------------
 Write-Step "1/6" "Configuring target workspace directory..."
 
-$defaultDrive = if (Test-Path -LiteralPath "D:\") { "D:\" } else { Join-Path $HOME "" }
+$hasFixedD = $false
+try {
+    $dDrive = [System.IO.DriveInfo]::new("D:\")
+    $hasFixedD = ($dDrive.DriveType -eq [System.IO.DriveType]::Fixed) -and $dDrive.IsReady
+} catch {
+    $hasFixedD = $false
+}
+$defaultDrive = if ($hasFixedD) { "D:\" } else { Join-Path $HOME "" }
 $defaultTarget = Join-Path $defaultDrive "_AI-Workspace"
 
 if ([string]::IsNullOrWhiteSpace($TargetPath)) {
@@ -123,7 +228,7 @@ foreach ($groupName in $toolGroups.Keys) {
 }
 
 if ($totalFound -eq 0) {
-    $detectedToolsSection = "  - (Standard Windows PowerShell built-in cmdlets only; install `uv`, `pnpm`, `rg`, `fd`, or `pandoc` anytime and re-run `install.ps1` to refresh)"
+    $detectedToolsSection = '  - (Standard Windows PowerShell built-in cmdlets only; install `uv`, `pnpm`, `rg`, `fd`, or `pandoc` anytime and re-run `install.ps1` to refresh)'
     Write-Host "  -> No optional third-party CLIs detected (PowerShell built-ins remain available)." -ForegroundColor DarkYellow
 } else {
     $detectedToolsSection = ($detectedLines -join "`r`n")
@@ -181,6 +286,12 @@ function Expand-Template([string]$RelTemplatePath) {
     return $rendered
 }
 
+# Backup state (unique directory per run; created lazily only when overwriting an existing file)
+$script:BackupRoot = Resolve-UniqueBackupRoot -WorkspacePath $TargetPath
+$script:BackupDirInitialized = $false
+$script:BackedUpFiles = New-Object System.Collections.Generic.List[object]
+$script:ModifiedFiles = New-Object System.Collections.Generic.List[string]
+
 # Core entry manuals (multi-client compatibility)
 $coreContent = Expand-Template "templates\AGENT_CORE.md.tpl"
 $entryFiles = @("GEMINI.md", "AGENTS.md")
@@ -189,13 +300,12 @@ if ($IncludeClaude) {
 }
 foreach ($ef in $entryFiles) {
     $dest = Join-Path $TargetPath $ef
-    Write-Utf8File $dest $coreContent
-    Write-Host "  -> Wrote $dest" -ForegroundColor Gray
+    [void](Write-ManagedFile -Path $dest -Content $coreContent -RelativePath $ef)
 }
 
 # Utility script & workspace readme
-Write-Utf8File (Join-Path $TargetPath "clean-tmp.ps1") (Expand-Template "templates\clean-tmp.ps1.tpl")
-Write-Utf8File (Join-Path $TargetPath "workspace\README.md") (Expand-Template "templates\workspace\README.md")
+[void](Write-ManagedFile -Path (Join-Path $TargetPath "clean-tmp.ps1") -Content (Expand-Template "templates\clean-tmp.ps1.tpl") -RelativePath "clean-tmp.ps1")
+[void](Write-ManagedFile -Path (Join-Path $TargetPath "workspace\README.md") -Content (Expand-Template "templates\workspace\README.md") -RelativePath "workspace\README.md")
 
 # Core skills
 $skillMaps = @{
@@ -208,9 +318,9 @@ if ($hasEgoCli) {
 }
 
 foreach ($tplKey in $skillMaps.Keys) {
-    $destSkill = Join-Path $TargetPath $skillMaps[$tplKey]
-    Write-Utf8File $destSkill (Expand-Template $tplKey)
-    Write-Host "  -> Wrote $destSkill" -ForegroundColor Gray
+    $relSkill = $skillMaps[$tplKey]
+    $destSkill = Join-Path $TargetPath $relSkill
+    [void](Write-ManagedFile -Path $destSkill -Content (Expand-Template $tplKey) -RelativePath $relSkill)
 }
 
 # ------------------------------------------------------------
