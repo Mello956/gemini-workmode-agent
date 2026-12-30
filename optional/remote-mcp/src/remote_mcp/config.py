@@ -361,7 +361,7 @@ def _default_safe_presets() -> dict[str, "CommandPreset"]:
             description="Show concise git status (read-only)",
         ),
         "git_diff_stat": CommandPreset(
-            argv=["git", "diff", "--stat"],
+            argv=["git", "diff", "--no-ext-diff", "--stat"],
             allowed_roots=["workspace"],
             allow_rel_path_arg=False,
             description="Show git diff summary (read-only)",

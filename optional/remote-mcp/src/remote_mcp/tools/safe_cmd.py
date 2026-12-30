@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -46,11 +47,72 @@ def _build_sanitized_env() -> dict[str, str]:
     return clean
 
 
+MIN_SAFE_GIT_VERSION = (2, 38)
+_GIT_VER_RE = re.compile(r"git version\s+(\d+)\.(\d+)", re.IGNORECASE)
+
+
 def _resolve_executable(cmd0: str) -> str | None:
     p = Path(cmd0)
     if p.is_absolute():
         return str(p) if p.is_file() else None
     return shutil.which(cmd0)
+
+
+def _query_git_version_raw(git_exe: str, env: dict[str, str]) -> str:
+    proc = subprocess.run(
+        [git_exe, "--version"],
+        shell=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=5,
+    )
+    if proc.returncode != 0:
+        raise OSError(proc.stderr.strip() or f"git --version exited with {proc.returncode}")
+    return proc.stdout.strip()
+
+
+def _check_git_min_version(git_exe: str, env: dict[str, str]) -> tuple[bool, str]:
+    try:
+        raw = _query_git_version_raw(git_exe, env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"Failed to verify Git version (Git >= 2.38 required): {exc}"
+    m = _GIT_VER_RE.search(raw)
+    if not m:
+        return False, f"Could not parse Git version from '{raw}' (Git >= 2.38 required)."
+    ver = (int(m.group(1)), int(m.group(2)))
+    if ver < MIN_SAFE_GIT_VERSION:
+        return (
+            False,
+            f"Git >= 2.38 is required for safe.bareRepository=explicit protection (found {ver[0]}.{ver[1]}).",
+        )
+    return True, raw
+
+
+def _inject_git_hardening_flags(argv: list[str]) -> None:
+    """Inject bare-repo & fsmonitor protections into git argv and enforce --no-ext-diff on git diff (T1)."""
+    # Locate git subcommand in argv[1:] (skipping any global flags) so `git diff` always gets --no-ext-diff
+    idx = 1
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok in ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"):
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        if tok.lower() == "diff" and "--no-ext-diff" not in argv[idx + 1 :]:
+            argv.insert(idx + 1, "--no-ext-diff")
+        break
+
+    argv[1:1] = [
+        "-c",
+        "safe.bareRepository=explicit",
+        "-c",
+        "core.fsmonitor=false",
+    ]
 
 
 def register_safe_command_tools(
@@ -148,7 +210,21 @@ def register_safe_command_tools(
             )
             return json.dumps({"error": exc.code, "message": exc.reason}, ensure_ascii=False)
 
+        sanitized_env = _build_sanitized_env()
         argv = [resolved_exe, *preset.argv[1:]]
+        if Path(resolved_exe).stem.lower() == "git":
+            git_ok, git_msg = _check_git_min_version(resolved_exe, sanitized_env)
+            if not git_ok:
+                audit.record(
+                    event_type="security_block",
+                    action="run_safe_command",
+                    status="denied",
+                    target=f"{preset_name}@{root_id}",
+                    detail={"reason": "git_version_too_old", "message": git_msg},
+                )
+                return json.dumps({"error": "GIT_VERSION_TOO_OLD", "message": git_msg}, ensure_ascii=False)
+            _inject_git_hardening_flags(argv)
+
         if target_rel_path.strip():
             if not preset.allow_rel_path_arg:
                 return json.dumps(
@@ -198,7 +274,7 @@ def register_safe_command_tools(
                 argv,
                 cwd=str(cwd_resolved.abs_path),
                 shell=False,
-                env=_build_sanitized_env(),
+                env=sanitized_env,
                 capture_output=True,
                 timeout=timeout,
             )

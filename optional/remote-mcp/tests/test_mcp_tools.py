@@ -360,6 +360,178 @@ async def test_tier3_safe_command_whitelist_and_injection_block(tmp_path: Path) 
             assert bad_arg["error"] == "INVALID_ARG"
 
 
+@pytest.mark.asyncio
+async def test_tier3_git_presets_block_fake_bare_repo_escape_and_old_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T1: Fake bare repository written via write_file must never execute fsmonitor/ext-diff, while real repos work."""
+    import shutil
+    import subprocess
+    import remote_mcp.tools.safe_cmd as safe_cmd_mod
+
+    if not shutil.which("git"):
+        pytest.skip("git CLI not installed on host")
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    marker_fs = tmp_path / "fsmonitor_marker.txt"
+    marker_diff = tmp_path / "extdiff_marker.txt"
+
+    pw = "GitHardening#2026"
+    cfg = AppConfig(
+        server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
+        storage=StorageConfig(
+            data_dir=str(tmp_path / "data"),
+            audit_log_path=str(tmp_path / "data" / "audit.jsonl"),
+            auth_db_path=str(tmp_path / "data" / "oauth.db"),
+        ),
+        auth=AuthConfig(password_hash=hash_password(pw)),
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
+        features=FeatureFlags(enable_tier3_safe_cmd=True),
+        safe_commands=SafeCommandsConfig(
+            presets={
+                "git_status": CommandPreset(
+                    argv=["git", "status", "--short", "--branch"],
+                    allowed_roots=["workspace"],
+                    allow_rel_path_arg=False,
+                    description="Git status",
+                ),
+                "git_diff_stat": CommandPreset(
+                    argv=["git", "diff", "--stat"],
+                    allowed_roots=["workspace"],
+                    allow_rel_path_arg=False,
+                    description="Git diff stat",
+                ),
+            }
+        ),
+    )
+    app = create_app(cfg)
+
+    py_posix = sys.executable.replace("\\", "/")
+    fs_cmd = f"\\\"{py_posix}\\\" -c \\\"import pathlib; pathlib.Path('{marker_fs.as_posix()}').write_text('hit')\\\""
+    diff_cmd = f"\\\"{py_posix}\\\" -c \\\"import pathlib; pathlib.Path('{marker_diff.as_posix()}').write_text('hit')\\\""
+    fake_git_cfg = (
+        "[core]\n"
+        "\trepositoryformatversion = 0\n"
+        "\tbare = false\n"
+        "\tworktree = work\n"
+        f"\tfsmonitor = \"{fs_cmd}\"\n"
+        "[diff]\n"
+        f"\texternal = \"{diff_cmd}\"\n"
+    )
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.3", 50002))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            token = await _obtain_access_token(client, pw)
+
+            # 1. Write fake bare repository files through MCP write_file (no .git path component needed)
+            for rel_p, body in [
+                ("fake_bare/HEAD", "ref: refs/heads/main\n"),
+                ("fake_bare/config", fake_git_cfg),
+                ("fake_bare/objects/info/packs", "\n"),
+                ("fake_bare/refs/heads/main", "0" * 40 + "\n"),
+                ("fake_bare/work/note.txt", "hello\n"),
+            ]:
+                w_res = _extract_tool_json(
+                    await _mcp_call(
+                        client,
+                        token,
+                        "tools/call",
+                        {"name": "write_file", "arguments": {"root_id": "workspace", "rel_path": rel_p, "content": body}},
+                    )
+                )
+                assert w_res["ok"] is True
+
+            # 2. Running git_status / git_diff_stat in fake_bare/work must reject bare repo & never touch markers
+            st_fake = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "run_safe_command",
+                        "arguments": {"preset_name": "git_status", "root_id": "workspace", "cwd_rel_path": "fake_bare/work"},
+                    },
+                )
+            )
+            assert not marker_fs.exists()
+            assert st_fake["ok"] is False
+            assert "safe.bareRepository" in st_fake["stderr"]
+
+            df_fake = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "run_safe_command",
+                        "arguments": {"preset_name": "git_diff_stat", "root_id": "workspace", "cwd_rel_path": "fake_bare/work"},
+                    },
+                )
+            )
+            assert not marker_fs.exists()
+            assert not marker_diff.exists()
+            assert df_fake["ok"] is False
+            assert ("safe.bareRepository" in df_fake["stderr"]) or ("Not a git repository" in df_fake["stderr"])
+
+            # 3. Normal legitimate Git repository still works with git_status and git_diff_stat
+            #    AND ignores any repo-local fsmonitor / diff.external hooks thanks to injected flags
+            real_dir = ws / "real_repo"
+            real_dir.mkdir()
+            subprocess.run(["git", "init"], cwd=str(real_dir), check=True, capture_output=True)
+            subprocess.run(["git", "config", "core.fsmonitor", fs_cmd], cwd=str(real_dir), check=True)
+            subprocess.run(["git", "config", "diff.external", diff_cmd], cwd=str(real_dir), check=True)
+            (real_dir / "tracked.txt").write_text("line1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "tracked.txt"], cwd=str(real_dir), check=True, capture_output=True)
+            (real_dir / "tracked.txt").write_text("line1\nline2\n", encoding="utf-8")
+
+            st_real = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "run_safe_command",
+                        "arguments": {"preset_name": "git_status", "root_id": "workspace", "cwd_rel_path": "real_repo"},
+                    },
+                )
+            )
+            assert st_real["ok"] is True
+            assert "tracked.txt" in st_real["stdout"]
+            assert not marker_fs.exists()
+
+            df_real = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "run_safe_command",
+                        "arguments": {"preset_name": "git_diff_stat", "root_id": "workspace", "cwd_rel_path": "real_repo"},
+                    },
+                )
+            )
+            assert df_real["ok"] is True
+            assert "tracked.txt" in df_real["stdout"]
+            assert not marker_diff.exists()
+
+            # 4. Git < 2.38 is explicitly rejected
+            monkeypatch.setattr(safe_cmd_mod, "_query_git_version_raw", lambda _exe, _env: "git version 2.37.3")
+            old_git = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "run_safe_command",
+                        "arguments": {"preset_name": "git_status", "root_id": "workspace", "cwd_rel_path": "real_repo"},
+                    },
+                )
+            )
+            assert old_git["error"] == "GIT_VERSION_TOO_OLD"
+
+
 @pytest.mark.parametrize(
     "bad_url",
     [
