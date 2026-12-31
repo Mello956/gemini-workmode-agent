@@ -62,7 +62,8 @@ flowchart LR
 请帮我部署开源项目 https://github.com/Mello956/gemini-workmode-agent ：
 1. 先阅读仓库根目录的 AGENTS.md，严格按其中的非交互流程执行；
 2. 克隆到独立源码目录后，Windows 请务必带 -NonInteractive 参数运行 install.ps1（如我也用 Claude 桌面端请加上 -IncludeClaude）；
-3. 完成后告诉我部署目录、ego-browser 是否已启用（如未安装请提醒受限能力），并把生成的 LAUNCH_PROMPT.txt 原文发给我复制粘贴。
+3. 完成后告诉我部署目录、ego-browser 是否已启用（如未安装请提醒受限能力），并把生成的 LAUNCH_PROMPT.txt 原文发给我复制粘贴；
+4. 随后主动问我是否需要配置手机/网页远程控制（V2.0 optional/remote-mcp）；若需要，请先让我选择【安全标准版（默认）】、【1A 读写分离版】或【1B 准满血版】，并按 optional/remote-mcp/docs/POWER_MODE_GUIDE.md 完成配置与上线安全核验。
 ```
 
 ---
@@ -123,6 +124,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - **原生官方协议**：内置完整 **OAuth 2.1 + PKCE (`S256`) + RFC 9728 / DCR** 与 **Streamable HTTP MCP**，直接对接 `gemini.google.com/customize/connectors`；
 - **代码级路径与权限校验**：白名单目录 `ro`/`rw` 分级、符号链接与 Windows Junction 逃逸拦截、拦截 `.env*`/密钥与嵌套 `.git`、远程禁止改写 `GEMINI.md`/`skills/` 及高危脚本入口、覆写前强制 `.backups/` 备份、Tier 3 只读预设命令默认关闭；
 - **Windows 单入口运维**：提供统一的 `remote.ps1` 管理初始化（自动收紧配置目录 ACL）、开机静默自启、多份轮转 `audit.jsonl` 审计日志、绑定后 `remote.ps1 lock` 关闭动态注册，以及 `remote.ps1 stop -StopTunnel -RevokeAllTokens` 快速停机（支持 Tailscale Funnel 与 Cloudflare Tunnel）。
+- **可选权限档位与实战指南**：支持在部署时由 AI 引导选择 **安全标准版（默认）**、**1A 读写分离版** 或 **1B 准满血版（run_py）**，详见 **[POWER_MODE_GUIDE.md](./optional/remote-mcp/docs/POWER_MODE_GUIDE.md)** 与只读状态脚本 **[sys_status.py](./optional/remote-mcp/examples/sys_status.py)**。
 
 ---
 
