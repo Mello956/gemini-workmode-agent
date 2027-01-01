@@ -72,6 +72,7 @@ try {
     Assert-True (Test-Path -LiteralPath $geminiPath) "GEMINI.md was created"
     Assert-True (Test-Path -LiteralPath $agentsPath) "AGENTS.md was created"
     Assert-True (Test-Path -LiteralPath $cleanScriptPath) "clean-tmp.ps1 was created"
+    Assert-True (Test-Path -LiteralPath (Join-Path $TestRoot "workspace\tmp-tasks")) "workspace\tmp-tasks was created"
     Assert-True (Test-Path -LiteralPath $promptPath) "LAUNCH_PROMPT.txt was created"
     Assert-True (Test-Path -LiteralPath (Join-Path $TestRoot "workspace\README.md")) "workspace\README.md was created"
     Assert-True (Test-Path -LiteralPath (Join-Path $TestRoot "skills\code-dev.md")) "skills\code-dev.md was created"

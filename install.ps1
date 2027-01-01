@@ -486,4 +486,7 @@ Write-Host "  1. Paste (Ctrl+V) the copied launch prompt into Gemini Custom"
 Write-Host "     Instructions ('Saved info') OR save it as '@fake-agent'."
 Write-Host "  2. In Work Mode, authorize/select folder: $TargetPath"
 Write-Host "     (Drop daily files into '$TargetPath\workspace\inbox')."
+if (-not (Test-Path -LiteralPath (Join-Path $TargetPath ".venv\Scripts\python.exe"))) {
+    Write-Host "  Tip: Run '.\install.ps1 -InitBaseVenv' (with uv) to pre-build offline .venv & cut network prompts." -ForegroundColor Gray
+}
 Write-Host "============================================================`n" -ForegroundColor DarkCyan

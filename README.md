@@ -90,6 +90,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 > **老用户升级说明**：已安装过旧版的用户拉取新代码后，需运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force` 更新工作区手册与技能文件。注意 `-Force` 会覆盖你在 `GEMINI.md`、`AGENTS.md`、`CLAUDE.md` 或 `skills/` 中手动修改过的自定义内容，覆盖前旧文件会自动备份到工作区的 `.backups\<yyyyMMdd-HHmmss>\` 目录下。
 
+> **可选预建离线 Python 底座（减少审批弹窗）**：如已安装 `uv`，运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -InitBaseVenv` 可在工作区预建 `.venv` 并安装常用办公/数据依赖（`openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`xlsxwriter`、`pillow`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest`），让日常 Python 脚本直接离线执行，减少包管理器查网审批弹窗。
+
 ### 第 2 步：在 Gemini 客户端粘贴一次启动指令（后续对话复用）
 
 打开 Gemini 客户端，任选一种方式按下 `Ctrl+V` 粘贴刚刚自动复制好的启动指令：
@@ -145,7 +147,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 1. 创建工作区目录结构：
    ```bash
-   mkdir -p ~/AI-Workspace/skills ~/AI-Workspace/workspace/{inbox,outbox,tmp-browser}
+   mkdir -p ~/AI-Workspace/skills ~/AI-Workspace/workspace/{inbox,outbox,tmp-browser,tmp-tasks}
    ```
 2. 将仓库 `templates/AGENT_CORE.md.tpl` 复制为 `~/AI-Workspace/GEMINI.md`（及 `AGENTS.md`），将 `templates/skills/*.tpl` 复制到 `~/AI-Workspace/skills/*.md`（去掉 `.tpl` 后缀），并把文件中的 `{{WORKSPACE_PATH}}` 和 `{{WORKSPACE_PATH_POSIX}}` 批量替换为你实际的绝对路径（如 `/Users/yourname/AI-Workspace`），按本机实际情况填写 `{{DETECTED_TOOLS_SECTION}}`。
 3. 打开 `prompts/launch-prompt.zh.txt`（或 `.en.txt`），将 `{{WORKSPACE_PATH}}` 替换为你的工作区路径后粘贴到客户端自定义指令中即可。
@@ -166,7 +168,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 1. **本地模式的限制主要靠提示词，不是强制沙箱**：在官方桌面客户端的本地工作模式下，`GEMINI.md` / `AGENTS.md` 中的目录边界、跳过 `.env` 等规则属于**提示词层面的软约束**，并非操作系统或代码级的强制沙箱。只勾选 `_AI-Workspace` 能限制客户端的文件选择器范围，但**一旦你在弹窗中点击“批准运行本地命令”**，该命令即以你当前操作系统用户的完整权限运行（代码级的硬路径校验仅在 `optional/remote-mcp/` 远程服务端工具调用中生效）。
 2. **人工审批习惯**：当桌面客户端弹出本地命令执行确认框时，请先核对命令**没有访问未授权敏感路径（如 `~/.ssh`、`C:\Users\<你>\AppData`、`.env`）**且**没有向陌生外部域名外发数据**，确认无误后再放行。
-3. **随时清理临时缓存**：可随时运行工作区根目录下的 `clean-tmp.ps1` 清空 `workspace\tmp-browser\` 下的临时文件。
+3. **随时清理临时缓存**：可随时运行工作区根目录下的 `clean-tmp.ps1` 清空 `workspace\tmp-browser\` 与 `workspace\tmp-tasks\` 下的临时文件。
 
 ---
 

@@ -89,6 +89,8 @@ What `install.ps1` does automatically:
 
 > **Upgrading Existing Workspaces**: After pulling updates, existing users should run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force` to refresh workspace manuals and skills. Note that `-Force` overwrites custom edits made inside `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, or `skills/`; existing files are backed up to `.backups\<yyyyMMdd-HHmmss>\` before overwriting.
 
+> **Optional Offline Python Base (Fewer Approval Pop-ups)**: If `uv` is installed, run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -InitBaseVenv` to pre-build `.venv` with common office/data packages (`openpyxl`, `pandas`, `python-docx`, `python-pptx`, `pypdf`, `xlsxwriter`, `pillow`, `pyyaml`, `requests`, `beautifulsoup4`, `lxml`, `pytest`) so daily Python scripts run offline without triggering package-manager network prompts.
+
 ### Step 2: Paste the launch instruction once in Gemini
 
 Open your Gemini client and press `Ctrl+V` in either place:
@@ -141,7 +143,7 @@ While purpose-built to solve Gemini Desktop Work Mode's pain points, the workspa
 
 1. Create the directory structure:
    ```bash
-   mkdir -p ~/AI-Workspace/skills ~/AI-Workspace/workspace/{inbox,outbox,tmp-browser}
+   mkdir -p ~/AI-Workspace/skills ~/AI-Workspace/workspace/{inbox,outbox,tmp-browser,tmp-tasks}
    ```
 2. Copy `templates/AGENT_CORE.md.tpl` to `~/AI-Workspace/GEMINI.md` (and `AGENTS.md`), copy `templates/skills/*.tpl` to `~/AI-Workspace/skills/*.md` (strip `.tpl`), and replace `{{WORKSPACE_PATH}}` / `{{WORKSPACE_PATH_POSIX}}` with your absolute path (e.g. `/Users/you/AI-Workspace`), filling in `{{DETECTED_TOOLS_SECTION}}` with your local CLIs.
 3. Replace `{{WORKSPACE_PATH}}` in `prompts/launch-prompt.en.txt` and paste it into your client's custom instructions.
@@ -154,7 +156,7 @@ Understand the actual boundary differences between Local Work Mode and the optio
 
 1. **Local Mode Relies on Prompt Rules, Not an Enforced Sandbox**: In local desktop Work Mode, directory boundaries and `.env` redaction rules inside `GEMINI.md` / `AGENTS.md` are **prompt-level instructions**, not an OS-level or code-enforced sandbox. Selecting only `_AI-Workspace` scopes the client's folder picker, **but once you approve a local shell command**, that command executes with your OS user account's full privileges (server-side path enforcement applies only to remote tool calls routed through `optional/remote-mcp/`).
 2. **Manual Command Review**: Whenever your desktop client prompts to execute a command, verify that it does **not** access unauthorized sensitive paths (`~/.ssh`, `AppData`, `.env`) or send data to unexpected external domains before approving.
-3. **Temp Cache Cleanup**: Run `clean-tmp.ps1` inside your workspace anytime to clear temporary files under `workspace\tmp-browser\`.
+3. **Temp Cache Cleanup**: Run `clean-tmp.ps1` inside your workspace anytime to clear temporary files under `workspace\tmp-browser\` and `workspace\tmp-tasks\`.
 
 ---
 
