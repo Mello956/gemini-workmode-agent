@@ -349,9 +349,18 @@ class PathGuard:
         if "\x00" in rel_path:
             raise PathGuardError("Null byte is not permitted in path.", "INVALID_PATH")
 
+        if rel_path in ("", ".", "./", ".\\"):
+            return []
+
         raw = rel_path.strip()
         if raw in ("", ".", "./", ".\\"):
             return []
+
+        if rel_path.endswith((" ", ".")):
+            raise PathGuardError(
+                f"Trailing dots or spaces in path '{rel_path}' are forbidden.",
+                "INVALID_PATH",
+            )
 
         if raw.startswith(("/", "\\")):
             raise PathGuardError(

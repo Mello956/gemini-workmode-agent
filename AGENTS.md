@@ -46,3 +46,10 @@ After finishing V1.1 local workspace deployment, proactively ask the user whethe
    - Verify `/healthz` returns `ok`, unauthenticated `POST /mcp` returns `401`, and `POST /register` returns `404`;
    - Instruct the user to save credentials to a password manager and delete any plaintext credential file on disk.
 Follow `optional/remote-mcp/docs/POWER_MODE_GUIDE.md` for full details.
+
+---
+
+## 6. Security & Adversarial Testing Gate (Mandatory for Contributors & AI Agents)
+Any change touching `path_guard`, `secret_scanner`, `config`, `auth/`, `security/`, `tools/`, or `install.ps1` path/write logic **MUST** satisfy both rules before committing:
+1. **Negative / Adversarial Tests Required**: Include dedicated tests proving that unauthorized access, whitelist bypasses, path/symlink/junction escapes, command/argument injection, or malformed credential/scrypt inputs are **explicitly rejected** (never test only the happy path).
+2. **Full Regression Green**: Run both the Python test suite (`optional/remote-mcp`: `pytest -q`) and the Windows installer self-test suite (`tests/test-install.ps1`) and confirm 100% pass before committing or pushing.
