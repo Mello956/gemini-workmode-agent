@@ -21,6 +21,7 @@ from remote_mcp.config import (
     generate_totp_secret,
     hash_password,
     load_config,
+    migrate_config_secrets,
 )
 from remote_mcp.security.audit import AuditLogger
 from remote_mcp.server import create_app
@@ -154,7 +155,24 @@ def _cmd_lock_registration(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_migrate_secrets(args: argparse.Namespace) -> int:
+    """Migrate plaintext auth.totp_secret from config.json into system keyring (or 0600 file fallback)."""
+    raw_path = args.config or os.environ.get("REMOTE_MCP_CONFIG") or DEFAULT_CONFIG_PATH
+    cfg_path = expand_win_path(str(raw_path))
+    try:
+        result = migrate_config_secrets(cfg_path, allow_file_fallback=not getattr(args, "no_file_fallback", False))
+    except Exception as exc:
+        print(f"[ERROR] Secret migration failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "--migrate-secrets":
+        raw_argv = ["migrate-secrets", *raw_argv[1:]]
+
     parser = argparse.ArgumentParser(
         prog="remote-mcp",
         description="gemini-workmode-agent V2.0 Remote Streamable HTTP MCP Server",
@@ -189,7 +207,15 @@ def main(argv: list[str] | None = None) -> int:
     p_lock.add_argument("--unlock", action="store_true", help="Re-enable dynamic client registration")
     p_lock.set_defaults(func=_cmd_lock_registration)
 
-    parsed = parser.parse_args(argv)
+    p_mig = sub.add_parser(
+        "migrate-secrets",
+        help="Move plaintext totp_secret out of config.json into system keyring (alias: --migrate-secrets)",
+    )
+    p_mig.add_argument("--config", default=None, help="Path to config.json")
+    p_mig.add_argument("--no-file-fallback", action="store_true", help="Fail if system keyring is unavailable")
+    p_mig.set_defaults(func=_cmd_migrate_secrets)
+
+    parsed = parser.parse_args(raw_argv)
     return int(parsed.func(parsed))
 
 

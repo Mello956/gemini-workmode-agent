@@ -8,11 +8,13 @@ import hmac
 import json
 import os
 import secrets
+import stat
 import struct
+import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -23,7 +25,17 @@ DEFAULT_CONFIG_PATH = "%LOCALAPPDATA%\\gemini-workmode-remote\\config.json"
 MIN_PASSWORD_LENGTH = 12
 MAX_PASSWORD_LENGTH = 256
 DEFAULT_SCRYPT_N = 131072  # 2^17 (OWASP recommended minimum)
-SCRYPT_MAXMEM = 256 * 1024 * 1024  # 256 MiB required for N=2^17, r=8
+MIN_SCRYPT_N = 1 << 14  # 16384
+MAX_SCRYPT_N = 1 << 20  # 1048576
+MIN_SCRYPT_R = 1
+MAX_SCRYPT_R = 32
+MIN_SCRYPT_P = 1
+MAX_SCRYPT_P = 16
+SCRYPT_MAXMEM = 256 * 1024 * 1024  # 256 MiB hard cap (supports N=2^17, r=8)
+
+TOTP_ENV_VAR = "REMOTE_MCP_TOTP_SECRET"
+KEYRING_SERVICE_NAME = "gemini-workmode-remote-mcp"
+KEYRING_TOTP_ACCOUNT_DEFAULT = "totp_secret"
 
 POSIX_FORBIDDEN_SUBTREES = (
     "/etc",
@@ -69,8 +81,26 @@ def _get_forbidden_system_subtrees() -> list[Path]:
     return dirs
 
 
+def validate_scrypt_params(n: int, r: int, p: int) -> None:
+    """Enforce explicit bounds on scrypt parameters (n, r, p, and estimated memory)."""
+    if n < MIN_SCRYPT_N or n > MAX_SCRYPT_N or (n & (n - 1)) != 0:
+        raise ValueError(
+            f"scrypt parameter n={n} must be a power of 2 in [{MIN_SCRYPT_N}, {MAX_SCRYPT_N}]."
+        )
+    if r < MIN_SCRYPT_R or r > MAX_SCRYPT_R:
+        raise ValueError(f"scrypt parameter r={r} must be in [{MIN_SCRYPT_R}, {MAX_SCRYPT_R}].")
+    if p < MIN_SCRYPT_P or p > MAX_SCRYPT_P:
+        raise ValueError(f"scrypt parameter p={p} must be in [{MIN_SCRYPT_P}, {MAX_SCRYPT_P}].")
+    estimated_mem = 128 * n * r * p
+    if estimated_mem > SCRYPT_MAXMEM:
+        raise ValueError(
+            f"scrypt estimated memory ({estimated_mem} bytes) exceeds limit ({SCRYPT_MAXMEM} bytes)."
+        )
+
+
 def hash_password(password: str, *, n: int = DEFAULT_SCRYPT_N, r: int = 8, p: int = 1) -> str:
-    """Hash a master password with scrypt (OWASP-aligned N=2^17, zero external deps)."""
+    """Hash a master password with scrypt (OWASP-aligned N=2^17, bounded parameters)."""
+    validate_scrypt_params(n, r, p)
     if not password or len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"Master password must be at least {MIN_PASSWORD_LENGTH} characters long.")
     if len(password) > MAX_PASSWORD_LENGTH:
@@ -91,7 +121,7 @@ def hash_password(password: str, *, n: int = DEFAULT_SCRYPT_N, r: int = 8, p: in
 
 
 def verify_password(password: str, stored_hash: str) -> bool:
-    """Constant-time verification against a scrypt hash string (R2-H2 length & memory guarded)."""
+    """Constant-time verification against a scrypt hash string (R2-H2 length & parameter bounded)."""
     if not password or len(password) > MAX_PASSWORD_LENGTH or not stored_hash:
         return False
     parts = stored_hash.split("$")
@@ -99,6 +129,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
     try:
         n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        validate_scrypt_params(n, r, p)
         salt = base64.urlsafe_b64decode(parts[4].encode("ascii"))
         expected = base64.urlsafe_b64decode(parts[5].encode("ascii"))
     except Exception:
@@ -224,6 +255,9 @@ class AuthConfig(BaseModel):
     password_hash: str = ""
     totp_enabled: bool = False
     totp_secret: str = ""
+    totp_secret_source: Literal["auto", "env", "keyring", "file", "config"] = "auto"
+    totp_secret_keyring_account: str = KEYRING_TOTP_ACCOUNT_DEFAULT
+    totp_secret_file: str = ""
     access_token_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     refresh_token_ttl_seconds: int = Field(default=2592000, ge=3600, le=31536000)
     auth_code_ttl_seconds: int = Field(default=300, ge=30, le=900)
@@ -242,10 +276,28 @@ class AuthConfig(BaseModel):
     )
     static_clients: list[StaticClientConfig] = Field(default_factory=list)
 
+    @field_validator("password_hash")
+    @classmethod
+    def _validate_password_hash(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            return ""
+        parts = cleaned.split("$")
+        if len(parts) != 6 or parts[0] != "scrypt":
+            raise ValueError("auth.password_hash must use format 'scrypt$<n>$<r>$<p>$<salt>$<hash>'.")
+        try:
+            n, r, p = int(parts[1]), int(parts[2]), int(parts[3])
+        except ValueError as exc:
+            raise ValueError("auth.password_hash scrypt parameters n, r, p must be integers.") from exc
+        validate_scrypt_params(n, r, p)
+        return cleaned
+
     @model_validator(mode="after")
     def _validate_totp(self) -> "AuthConfig":
         if self.totp_enabled and not self.totp_secret.strip():
-            raise ValueError("totp_secret must be set when totp_enabled is true")
+            raise ValueError(
+                "totp_secret must be available (via REMOTE_MCP_TOTP_SECRET env, system keyring, secret file, or config) when totp_enabled is true"
+            )
         return self
 
 
@@ -281,9 +333,10 @@ class RootConfig(BaseModel):
                 if not is_strict_temp_child:
                     raise ValueError(f"Refusing to expose LOCALAPPDATA directory: '{resolved}'")
 
-        # 4. Reject C:\Users root and OS user home directory itself
+        # 4. Reject users parent directories (Windows C:\Users, POSIX /home & /Users) and OS user home directory itself
         norm = os.path.normcase(str(resolved)).rstrip("\\/")
-        if norm == "c:\\users":
+        norm_posix = norm.replace("\\", "/").lower()
+        if norm == "c:\\users" or norm_posix in ("/home", "/users"):
             raise ValueError(f"Refusing to expose users parent directory: '{resolved}'")
         try:
             home_norm = os.path.normcase(str(Path.home().resolve())).rstrip("\\/")
@@ -418,11 +471,149 @@ class AppConfig(BaseModel):
         return self
 
 
+def _keyring_get_secret(account: str) -> str:
+    try:
+        import keyring
+
+        val = keyring.get_password(KEYRING_SERVICE_NAME, account)
+        return val.strip() if isinstance(val, str) else ""
+    except Exception:
+        return ""
+
+
+def _keyring_set_secret(account: str, secret_value: str) -> None:
+    import keyring
+
+    keyring.set_password(KEYRING_SERVICE_NAME, account, secret_value)
+    readback = keyring.get_password(KEYRING_SERVICE_NAME, account)
+    if readback != secret_value:
+        raise RuntimeError("Keyring write verification failed: stored secret could not be read back.")
+
+
+def resolve_totp_secret(
+    auth_data: dict[str, Any],
+    *,
+    config_dir: Path | None = None,
+) -> tuple[str, str]:
+    """Resolve TOTP secret by priority: env -> keyring -> 0600 file -> legacy plaintext config.json."""
+    # 1. Environment variable (highest priority)
+    env_val = os.environ.get(TOTP_ENV_VAR, "").strip()
+    if env_val:
+        return env_val, "env"
+
+    # 2. System credential manager via keyring
+    account = str(auth_data.get("totp_secret_keyring_account") or KEYRING_TOTP_ACCOUNT_DEFAULT).strip()
+    if account:
+        kr_val = _keyring_get_secret(account)
+        if kr_val:
+            return kr_val, "keyring"
+
+    # 3. Standalone secret file (0600 recommended on POSIX)
+    raw_file = str(auth_data.get("totp_secret_file") or "").strip()
+    candidate_file: Path | None = None
+    if raw_file:
+        candidate_file = expand_win_path(raw_file)
+    elif config_dir is not None:
+        default_file = config_dir / "totp.secret"
+        if default_file.is_file():
+            candidate_file = default_file
+
+    if candidate_file is not None and candidate_file.is_file():
+        if os.name != "nt":
+            try:
+                mode = stat.S_IMODE(candidate_file.stat().st_mode)
+                if mode & 0o077:
+                    print(
+                        f"[WARN] TOTP secret file '{candidate_file}' has overly broad permissions ({oct(mode)}); "
+                        "run chmod 600.",
+                        file=sys.stderr,
+                    )
+            except OSError:
+                pass
+        file_val = candidate_file.read_text(encoding="utf-8-sig").strip()
+        if file_val:
+            return file_val, "file"
+
+    # 4. Legacy plaintext in config.json
+    cfg_val = str(auth_data.get("totp_secret") or "").strip()
+    if cfg_val:
+        return cfg_val, "config"
+
+    return "", "none"
+
+
+def migrate_config_secrets(
+    cfg_path: Path,
+    *,
+    allow_file_fallback: bool = True,
+) -> dict[str, Any]:
+    """Migrate plaintext auth.totp_secret out of config.json into keyring (or 0600 file fallback)."""
+    resolved_cfg = expand_win_path(str(cfg_path))
+    if not resolved_cfg.is_file():
+        raise FileNotFoundError(f"Remote MCP config not found: {resolved_cfg}")
+
+    data = json.loads(resolved_cfg.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("config.json root must be a JSON object.")
+
+    auth = data.setdefault("auth", {})
+    plaintext_secret = str(auth.get("totp_secret") or "").strip()
+    if not plaintext_secret:
+        return {
+            "ok": True,
+            "migrated": False,
+            "config": str(resolved_cfg),
+            "message": "No plaintext auth.totp_secret found in config.json; nothing to migrate.",
+        }
+
+    account = str(auth.get("totp_secret_keyring_account") or KEYRING_TOTP_ACCOUNT_DEFAULT).strip()
+    target_source = "keyring"
+    secret_file_path = ""
+
+    try:
+        _keyring_set_secret(account, plaintext_secret)
+    except Exception as exc:
+        if not allow_file_fallback:
+            raise RuntimeError(f"Keyring storage failed and file fallback is disabled: {exc}") from exc
+        secret_file = resolved_cfg.parent / "totp.secret"
+        secret_file.write_text(plaintext_secret + "\n", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(secret_file, 0o600)
+        target_source = "file"
+        secret_file_path = str(secret_file)
+
+    auth.pop("totp_secret", None)
+    auth["totp_secret_source"] = target_source
+    if target_source == "keyring":
+        auth["totp_secret_keyring_account"] = account
+    else:
+        auth["totp_secret_file"] = secret_file_path
+
+    resolved_cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Verify round-trip via load_config
+    reloaded = load_config(resolved_cfg)
+    if reloaded.auth.totp_secret != plaintext_secret:
+        raise RuntimeError("Post-migration verification failed: reloaded TOTP secret does not match.")
+
+    return {
+        "ok": True,
+        "migrated": True,
+        "config": str(resolved_cfg),
+        "target_source": target_source,
+        "keyring_service": KEYRING_SERVICE_NAME if target_source == "keyring" else "",
+        "keyring_account": account if target_source == "keyring" else "",
+        "secret_file": secret_file_path,
+        "message": "Plaintext totp_secret migrated and scrubbed from config.json. Existing Authenticator apps continue working without re-scanning.",
+    }
+
+
 def load_config(path: str | Path | None = None) -> AppConfig:
     """Load and validate AppConfig from JSON file (UTF-8).
 
     Supports lean config.json files: if `storage` paths are omitted, defaults them
     adjacent to the loaded config.json directory so runtime files stay self-contained.
+    Resolves auth.totp_secret via env -> keyring -> 0600 secret file -> legacy plaintext config.
     """
     raw_path = path or os.environ.get("REMOTE_MCP_CONFIG") or DEFAULT_CONFIG_PATH
     cfg_path = expand_win_path(str(raw_path))
@@ -443,4 +634,19 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             storage_raw.setdefault("data_dir", str(base_dir))
             storage_raw.setdefault("audit_log_path", str(base_dir / "audit.jsonl"))
             storage_raw.setdefault("auth_db_path", str(base_dir / "oauth.db"))
+
+        auth_raw = data.get("auth")
+        if isinstance(auth_raw, dict):
+            has_plaintext = bool(str(auth_raw.get("totp_secret") or "").strip())
+            resolved_secret, source_used = resolve_totp_secret(auth_raw, config_dir=cfg_dir)
+            if resolved_secret:
+                auth_raw["totp_secret"] = resolved_secret
+                if auth_raw.get("totp_secret_source", "auto") == "auto":
+                    auth_raw["totp_secret_source"] = source_used
+            if has_plaintext and source_used == "config":
+                print(
+                    f"[WARN] Plaintext auth.totp_secret detected in '{cfg_path}'. "
+                    "Run 'remote-mcp migrate-secrets' (or 'remote-mcp --migrate-secrets') to move it into the system credential manager.",
+                    file=sys.stderr,
+                )
     return AppConfig.model_validate(data)
