@@ -1,5 +1,7 @@
 # AI Agent Auto-Install Guide (`gemini-workmode-agent`)
 
+> **Codebase Review / Architecture Map**: Before scanning the repository, read [`llms.txt`](./llms.txt) first and open only the files relevant to your task (skip `uv.lock` files and duplicate-language docs by default).
+
 If a user gives you this repository URL (or clones it for you) and asks you to **set up `fake-agent` / `gemini-workmode-agent` on their machine**, follow this exact non-interactive workflow:
 
 ## 1. Detect OS & Check Existing Repo

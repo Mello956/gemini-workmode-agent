@@ -1,0 +1,64 @@
+# gemini-workmode-agent (`fake-antigravity`) — AI Codebase Map
+
+> Fast architecture index for AI code reviewers and coding agents. Read this file first, then open only the files relevant to your task instead of scanning the entire repository.
+
+## 1. Project Overview & Module Split
+This repository contains **two decoupled modules**:
+- **V1 — Local Workspace Installer & Agent Templates (repo root)**: Turns official Gemini Desktop Work Mode (and Claude Desktop / Codex / local-folder AI clients) into a compliant local Agent without TOS/ban risks, OAuth extraction, or wrapper clients. Windows-first (`PowerShell 5.1+`), manual 3-step guide for macOS/Linux.
+- **V2 — Optional Remote Streamable HTTP MCP Server (`optional/remote-mcp/`)**: Python 3.12+ Starlette/MCP server enabling Gemini Web & Mobile Custom Connectors to reach a local PC over Tailscale Funnel or Cloudflare Named Tunnel with OAuth 2.1 + PKCE, TOTP/keyring, and code-level security boundaries.
+
+## 2. Default Skip List (Save Tokens)
+Do **NOT** read these files unless the user explicitly asks to inspect lockfiles, translations, or test suites:
+- `optional/remote-mcp/uv.lock` (large lockfile)
+- `templates/base-venv/uv.lock` (large lockfile)
+- Duplicate language docs: read **either** `README.md` (ZH) **or** `README_EN.md` (EN), not both; same for `prompts/launch-prompt.{zh,en}.txt` and `optional/remote-mcp/prompts/remote-launch-prompt.{zh,en}.txt`
+- `tests/` and `optional/remote-mcp/tests/` (only read when auditing test coverage or adding regression tests)
+- Runtime/untracked dirs if present locally: `.venv/`, `.backups/`, `__pycache__/`, `.pytest_cache/`
+
+## 3. Task-to-File Map (Read Only What You Need)
+
+### A. V1 Installer, Templates & Client Profiles
+- `install.ps1` — Main Windows installer (pure ASCII source, UTF-8 no-BOM template rendering, `-Profile`, `-InitBaseVenv`, `-Force` backups, Junction/Symlink escape guard that preserves OneDrive placeholders).
+- `templates/AGENT_CORE.md.tpl` & `templates/core/AGENT_CORE.md.tpl` — Core operating manual rendered to `GEMINI.md` / `AGENTS.md` (anti-deadlock plain-text prompts, 3 client capability modes, Windows encoding/PowerShell rules, offline `.venv` reuse, prompt-injection defense).
+- `templates/profiles/{gemini-desktop,claude-desktop,codex}.md` — Client-specific profile overrides decoupled from core manual.
+- `templates/skills/{plan-and-execute,code-dev,doc-office,browser-agent}.md.tpl` — On-demand task skills.
+- `templates/clean-tmp.ps1.tpl` — Resets `workspace\tmp-browser` and `workspace\tmp-tasks`.
+- `templates/base-venv/pyproject.toml` — Pinned offline Python base-venv packages.
+- `prompts/launch-prompt.zh.txt` — User-facing Custom Instructions launch prompt.
+
+### B. V2 Remote MCP Server, Auth & Configuration (`optional/remote-mcp/`)
+- `optional/remote-mcp/src/remote_mcp/server.py` — ASGI app (Starlette + official `mcp` SDK), OAuth 2.1 + PKCE, DCR, token revocation, DNS rebinding protection, `/login`, `/healthz`, `/.well-known/oauth-protected-resource`, tiered tool registration.
+- `optional/remote-mcp/src/remote_mcp/cli.py` — CLI entrypoint (`remote-mcp = "remote_mcp.cli:main"`).
+- `optional/remote-mcp/src/remote_mcp/config.py` & `optional/remote-mcp/config.example.json` — Pydantic config schema, roots (`ro`/`rw`, `allow_code_write`), and safe defaults (`127.0.0.1:8787`, `allow_code_write=false`, browser/safe_cmd disabled by default).
+- `optional/remote-mcp/src/remote_mcp/auth/{provider,store,login_ui}.py` — OAuth provider, SQLite/keyring credential & TOTP storage (scrypt bounds), local consent UI.
+
+### C. V2 Security Hard Boundaries (`optional/remote-mcp/src/remote_mcp/security/`)
+- `path_guard.py` — Hard root containment (lexical + `realpath`), blocks UNC paths, NTFS ADS (`:`), null bytes, Windows reserved device names, Junction/Symlink escapes, layered secret file globs, and globally write-protected dirs (`.backups`, `.git`, `.vscode`, `.agents`, `.claude`, `.cursor`, `.github`, `.idea`, `.windsurf`, `skills`).
+- `backup.py` — Mandatory atomic pre-overwrite snapshot to `<root>/.backups/` + temp-file `os.replace()` (UTF-8 no-BOM).
+- `secret_scanner.py` — Read-side secret scanning.
+- `audit.py` — Structured security/tool audit logging.
+
+### D. V2 Tools & Windows Operations (`optional/remote-mcp/`)
+- `src/remote_mcp/tools/fs_read.py` — Tier 1 read tools & `bootstrap_workspace`.
+- `src/remote_mcp/tools/fs_write.py` — Tier 2 write tools (non-code whitelist when `allow_code_write=false`).
+- `src/remote_mcp/tools/doc_tools.py` — Tier 2 document/Office tools.
+- `src/remote_mcp/tools/browser_tools.py` — Tier 2 domain-allowlisted web fetch (off by default).
+- `src/remote_mcp/tools/safe_cmd.py` — Tier 3 allowlisted safe commands & hardened git presets (off by default).
+- `remote.ps1` & `scripts/{setup-remote,start-remote,stop-remote,install-autostart,view-audit}.ps1` — Unified lifecycle CLI (`setup`, `start`, `stop -StopTunnel -RevokeAllTokens`, `status`, `lock`/`unlock`, `logs`, `revoke`, `autostart`).
+- `docs/POWER_MODE_GUIDE.md` & `examples/sys_status.py` — Tier 1A / Tier 1B power-mode setup guide and read-only example script.
+
+### E. Onboarding, CI & Test Gates
+- `AGENTS.md` — Non-interactive agent setup guide, V2 tier-selection rules, and mandatory security/adversarial testing gate.
+- `.github/workflows/test.yml` — Windows GitHub Actions CI running both V1 and V2 suites.
+- `tests/test-install.ps1` — V1 zero-dependency installer self-tests.
+- `optional/remote-mcp/tests/{test_adversarial_security,test_path_guard,test_backup_write,test_secret_scanner,test_config_security,test_oauth_flow,test_mcp_tools}.py` & `tests/test_scripts.ps1` — V2 security, OAuth, tool, and script regression tests.
+
+## 4. Security Model Quick Facts (Avoid Misdiagnosis)
+- **V1 is prompt-level soft guidance + user approval**, NOT an OS sandbox; approved terminal commands run with the current OS user's privileges.
+- **V2 enforces code-level hard boundaries** in `security/path_guard.py`, `backup.py`, `secret_scanner.py`, and `auth/`. Runtime state (`config.json`, DB, logs) lives strictly under `%LOCALAPPDATA%\gemini-workmode-remote\` and must never be committed to Git.
+- **Post-bind hardening**: `.\remote.ps1 lock` disables public DCR (`/register` returns `404`). Never mix `enable_tier2_browser=true` with script execution.
+
+## 5. Recommended Scoped Review Prompts
+- **V1 only**: "Read `llms.txt`, then review `install.ps1` and `templates/AGENT_CORE.md.tpl` only."
+- **V2 security only**: "Read `llms.txt`, then audit `optional/remote-mcp/src/remote_mcp/security/{path_guard,backup,secret_scanner}.py` and `server.py`."
+- **V2 auth & tools**: "Read `llms.txt`, then review `optional/remote-mcp/src/remote_mcp/auth/` and `tools/`."
