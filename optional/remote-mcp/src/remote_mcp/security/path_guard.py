@@ -209,29 +209,53 @@ GLOBAL_WRITE_PROTECTED_FILE_GLOBS = (
     "*.pyw",
     "*.pyc",
     "*.pyd",
+    "*.docm",
+    "*.xlsm",
+    "*.pptm",
+    ".bashrc",
+    ".gitconfig",
 )
 
-# Additionally blocked from remote WRITE when root.allow_code_write == False (R2-H4 & T2)
-CODE_WRITE_RESTRICTED_GLOBS = (
-    "*.py",
-    "*.js",
-    "*.mjs",
-    "*.cjs",
-    "*.ts",
-    "*.mts",
-    "*.cts",
-    "*.jsx",
-    "*.tsx",
-    "*.sh",
-    "*.bash",
-    "*.rb",
-    "*.pl",
-    "*.php",
-    "*.lua",
+# Highest-priority engineering metadata/config files blocked on allow_code_write=False roots
+# even if their extension is in the write whitelist or extra_allowed_write_exts.
+NON_CODE_WRITE_DENIED_FILE_GLOBS = (
     "package.json",
-    "makefile",
-    ".envrc",
+    "tsconfig.json",
     "pyproject.toml",
+    "requirements*.txt",
+    "uv.lock",
+    "makefile",
+    "dockerfile",
+    ".envrc",
+    "config.json",
+    "mcp.json",
+    ".bashrc",
+    ".gitconfig",
+)
+
+# Default explicit write extension whitelist when root.allow_code_write == False.
+# Excludes macro-enabled Office (*.docm/*.xlsm/*.pptm), *.svg, *.html, scripts, and code files.
+DEFAULT_ALLOWED_WRITE_EXTENSIONS = frozenset(
+    {
+        # Plain text / structured data
+        ".md",
+        ".txt",
+        ".rst",
+        ".csv",
+        ".tsv",
+        ".log",
+        # Macro-free Office & PDF documents
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".pdf",
+        # Static images & Mermaid diagram source
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".mmd",
+    }
 )
 
 
@@ -287,6 +311,15 @@ class PathGuard:
                 *(d.lower().strip() for d in security.extra_denied_dir_names if d.strip()),
             }
         )
+        extra_exts: set[str] = set()
+        for raw_ext in security.extra_allowed_write_exts:
+            cleaned_ext = raw_ext.strip().lower()
+            if not cleaned_ext:
+                continue
+            if not cleaned_ext.startswith("."):
+                cleaned_ext = "." + cleaned_ext
+            extra_exts.add(cleaned_ext)
+        self._allowed_write_exts = frozenset({*DEFAULT_ALLOWED_WRITE_EXTENSIONS, *extra_exts})
 
     @property
     def root_ids(self) -> list[str]:
@@ -345,6 +378,11 @@ class PathGuard:
             clean_seg = seg.rstrip(" .")
             if not clean_seg:
                 raise PathGuardError(f"Invalid path segment '{seg}'.", "INVALID_PATH")
+            if seg != clean_seg:
+                raise PathGuardError(
+                    f"Trailing dots or spaces in path segment '{seg}' are forbidden.",
+                    "INVALID_PATH",
+                )
             base_name = clean_seg.split(".", 1)[0].strip().lower()
             if base_name in WINDOWS_RESERVED_NAMES:
                 raise PathGuardError(f"Windows reserved device name '{seg}' is forbidden.", "RESERVED_NAME")
@@ -410,13 +448,20 @@ class PathGuard:
                         f"Remote modification of protected manual/auto-exec file '{leaf}' "
                         f"(matched '{pattern}') is forbidden."
                     )
-            if not allow_code_write:
-                for pattern in CODE_WRITE_RESTRICTED_GLOBS:
+            if not allow_code_write and not is_dir:
+                for pattern in NON_CODE_WRITE_DENIED_FILE_GLOBS:
                     if fnmatch.fnmatch(leaf, pattern):
                         return (
-                            f"Remote writing of code/script file '{leaf}' is disabled on this root "
+                            f"Remote writing of protected project/config file '{leaf}' is disabled on this root "
                             "(set allow_code_write=true on dedicated code roots to enable)."
                         )
+                leaf_ext = Path(leaf).suffix.lower()
+                if not leaf_ext or leaf_ext not in self._allowed_write_exts:
+                    return (
+                        f"Remote writing of '{leaf}' (extension '{leaf_ext or '<none>'}') is not in the allowed "
+                        "non-code write whitelist (set allow_code_write=true on dedicated code roots or add to "
+                        "security.extra_allowed_write_exts)."
+                    )
 
         return None
 

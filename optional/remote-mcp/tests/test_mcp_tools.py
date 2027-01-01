@@ -386,7 +386,7 @@ async def test_tier3_git_presets_block_fake_bare_repo_escape_and_old_git(
             auth_db_path=str(tmp_path / "data" / "oauth.db"),
         ),
         auth=AuthConfig(password_hash=hash_password(pw)),
-        roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw", allow_code_write=True)],
         features=FeatureFlags(enable_tier3_safe_cmd=True),
         safe_commands=SafeCommandsConfig(
             presets={

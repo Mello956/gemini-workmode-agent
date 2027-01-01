@@ -337,3 +337,84 @@ def test_code_package_dirs_named_token_or_password_are_browsable_and_lean_config
     assert loaded.storage.resolved_audit_log_path() == (cfg_dir / "audit.jsonl").resolve()
     assert "git_status" in loaded.safe_commands.presets
 
+
+@pytest.mark.parametrize(
+    "blocked_non_code_write",
+    [
+        "main.go",
+        "lib.rs",
+        "infra.tf",
+        "build.gradle",
+        "script.ps1",
+        "macro.xlsm",
+        "macro.docm",
+        "macro.pptm",
+        "Makefile",
+        "Dockerfile",
+        "requirements.txt",
+        "requirements-dev.txt",
+        "package.json",
+        "tsconfig.json",
+        "pyproject.toml",
+        "uv.lock",
+        "config.json",
+        "mcp.json",
+        ".bashrc",
+        ".gitconfig",
+        "page.html",
+        "diagram.svg",
+        "extensionless_file",
+        "evil.py.",
+        "evil.py ",
+        "note.txt:ads",
+        "A.PY",
+    ],
+)
+def test_non_code_write_whitelist_rejects_unlisted_and_bypass_attempts(
+    tmp_path: Path, blocked_non_code_write: str
+) -> None:
+    """Step 1: allow_code_write=False enforces strict write extension whitelist + hard denylist."""
+    guard, _, _, _ = _make_guard(tmp_path)
+    with pytest.raises(PathGuardError) as exc_info:
+        guard.resolve("workspace", blocked_non_code_write, require_write=True)
+    assert exc_info.value.code in ("WRITE_PROTECTED", "INVALID_PATH", "ADS_FORBIDDEN", "SENSITIVE_PATH")
+
+
+@pytest.mark.parametrize(
+    "allowed_non_code_write",
+    [
+        "notes.md",
+        "report.docx",
+        "sheet.xlsx",
+        "slides.pptx",
+        "export.csv",
+        "summary.pdf",
+        "chart.png",
+        "flow.mmd",
+        "sub/readme.txt",
+    ],
+)
+def test_non_code_write_whitelist_allows_safe_document_formats(
+    tmp_path: Path, allowed_non_code_write: str
+) -> None:
+    """Step 1: Whitelisted non-code document/image formats remain writable on allow_code_write=False roots."""
+    guard, _, _, _ = _make_guard(tmp_path)
+    resolved = guard.resolve("workspace", allowed_non_code_write, require_write=True)
+    assert resolved.rel_posix == allowed_non_code_write
+
+
+def test_extra_allowed_write_exts_still_blocks_hard_denied_metadata(tmp_path: Path) -> None:
+    """Even when .json is added to extra_allowed_write_exts, package.json/config.json/mcp.json stay blocked."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    guard = PathGuard(
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw", allow_code_write=False)],
+        security=SecurityConfig(extra_allowed_write_exts=[".json"]),
+    )
+    assert guard.resolve("workspace", "data/export.json", require_write=True).rel_posix == "data/export.json"
+    for protected in ("package.json", "tsconfig.json", "config.json", "mcp.json"):
+        with pytest.raises(PathGuardError) as exc_info:
+            guard.resolve("workspace", protected, require_write=True)
+        assert exc_info.value.code == "WRITE_PROTECTED"
+
+

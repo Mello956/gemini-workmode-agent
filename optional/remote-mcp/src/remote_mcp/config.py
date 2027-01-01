@@ -308,6 +308,8 @@ class SecurityConfig(BaseModel):
     write_rate_limit_per_minute: int = Field(default=60, ge=1, le=600)
     extra_denied_globs: list[str] = Field(default_factory=list)
     extra_denied_dir_names: list[str] = Field(default_factory=list)
+    extra_allowed_write_exts: list[str] = Field(default_factory=list)
+    secret_scan_allowlist: list[str] = Field(default_factory=list)
 
 
 class FeatureFlags(BaseModel):
