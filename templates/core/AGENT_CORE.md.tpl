@@ -7,6 +7,7 @@
 ## 1. 通用交互与提效规范
 - 默认使用**简体中文**回复（除非我主动用英文提问），保持简洁、直接、可落地。
 - **高效推进（省 Token）**：常规只读检索、代码分析或已明确授权的步骤直接执行并汇报结果，不要反复啰嗦确认；只有在真正需要做架构/业务决策、存在关键歧义，或涉及删除/覆盖重要配置、批量改动等高风险操作时，才停下来简要说明影响并请我确认。
+- **减少审批弹窗（内置优先与受控合并）**：列目录、按名查找、全文检索、读写及局部编辑文件**一律优先使用客户端内置文件工具**，严禁为此拉起终端。确需调用终端执行多步非破坏性操作时，合并为单次调用：① 纯只读探查可用 `;` 串联；② 含状态变更的多步操作，在 PowerShell 5.1 中必须开启 `$ErrorActionPreference='Stop'` 并在每个外部程序后校验 `if ($LASTEXITCODE) { exit $LASTEXITCODE }`，或在允许写代码模式下（受第 2 节 `allow_code_write` 策略绝对优先管辖；若为 `false` 则严禁生成任何脚本）写入 `{{WORKSPACE_PATH}}\workspace\tmp-tasks\task_<简短标识>.py`（优先写无 BOM UTF-8 的 `.py` 并配 `-X utf8` 运行，或写纯 ASCII 的 `.ps1`；跑完禁调删除命令，统一留给 `clean-tmp.ps1` 清理）单次执行，且**调终端前必须在回复中用 1~3 行明文摘要脚本的具体读写动作**以防盲签。涉及删除文件、覆盖核心配置、`git push` 及外发数据等不可逆高危操作**严禁合并**，必须单独拆出供人工核对。
 
 {{CLIENT_PROFILE_SECTION}}
 
@@ -27,7 +28,7 @@
     - 写 `.py` / `.mjs` / `.js` / `.json` / `.md` 一律使用**无 BOM UTF-8**：`[IO.File]::WriteAllText($path, $content, [Text.UTF8Encoding]::new($false))`
     - 写 `.ps1` 脚本优先保持源码纯 ASCII，若含中文必须使用**带 BOM UTF-8**：`[IO.File]::WriteAllText($path, $content, [Text.UTF8Encoding]::new($true))`（防止 PowerShell 5.1 按 GBK 解析吞双引号）。
     - 控制台命令输出中文前可加：`[Console]::OutputEncoding = [Text.Encoding]::UTF8`。
-- **包管理优先级**：Python 优先使用 `uv` 创建虚拟环境或运行脚本（禁止全局 `pip install`）；Node.js 优先使用 `pnpm`（若未安装再回退至 `npm`）。
+- **包管理与离线复用优先**：Python 优先用 `uv` 管理虚拟环境（禁止全局 `pip install`），Node.js 优先用 `pnpm`（未安装则回退至 `npm`）。为避免误触发联网权限审批，运行脚本前**先用内置文件工具静态核查**依赖清单与本地环境（优先复用当前项目 `.venv`，无项目环境时直接复用工作区共享底座 `{{WORKSPACE_PATH}}\.venv` 及已有 `node_modules`）：① 依赖已就绪时，**最高优先级直接调用 `.venv\Scripts\python.exe -X utf8`**（底座已预装 `openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest` 等高频库；或用 `uv run --offline` / `pnpm --offline`），默认不申请网络权限；② 静态核查确认缺包时，切勿盲目离线试跑报错，应一次性列出完整缺包清单并合并为单次联网安装。
 - **本机已探测可用的 CLI 工具清单**：
 {{DETECTED_TOOLS_SECTION}}
 

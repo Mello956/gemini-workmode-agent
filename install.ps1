@@ -325,7 +325,7 @@ if ($hasEgoCli) {
 Write-Step "4/6" "Rendering workspace manuals and skills (UTF-8 no BOM)..."
 
 # Ensure workspace folders exist without deleting existing user files
-foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\tmp-browser")) {
+foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\tmp-browser", "workspace\tmp-tasks")) {
     $dirPath = Join-Path $TargetPath $sub
     if (-not (Test-PathUnderDirectory -CandidatePath $dirPath -BaseDirectory $TargetPath)) {
         throw "Refusing to use directory outside workspace boundary: '$dirPath'"
