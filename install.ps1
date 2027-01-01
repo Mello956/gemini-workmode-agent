@@ -17,7 +17,8 @@ param(
     [switch]$NoPin,
     [switch]$NoClipboard,
     [switch]$NonInteractive,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$InitBaseVenv
 )
 
 $ErrorActionPreference = "Stop"
@@ -269,7 +270,7 @@ if ($hasEgoCli) {
 Write-Step "4/6" "Rendering workspace manuals and skills (UTF-8 no BOM)..."
 
 # Ensure workspace folders exist without deleting existing user files
-foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\tmp-browser")) {
+foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\tmp-browser", "workspace\tmp-tasks")) {
     $dirPath = Join-Path $TargetPath $sub
     if (-not (Test-Path -LiteralPath $dirPath)) {
         New-Item -ItemType Directory -Force -Path $dirPath | Out-Null
@@ -321,6 +322,24 @@ foreach ($tplKey in $skillMaps.Keys) {
     $relSkill = $skillMaps[$tplKey]
     $destSkill = Join-Path $TargetPath $relSkill
     [void](Write-ManagedFile -Path $destSkill -Content (Expand-Template $tplKey) -RelativePath $relSkill)
+}
+
+if ($InitBaseVenv) {
+    Write-Host "`n  -> [InitBaseVenv] Setting up shared offline Python base (.venv)..." -ForegroundColor Cyan
+    $uvCmd = Get-Command uv -ErrorAction SilentlyContinue
+    if ($null -eq $uvCmd) {
+        Write-Host "  -> [WARN] 'uv' not found in PATH; skipping .venv creation. Install uv and re-run with -InitBaseVenv." -ForegroundColor Yellow
+    } else {
+        $baseVenv = Join-Path $TargetPath ".venv"
+        $basePy = Join-Path $baseVenv "Scripts\python.exe"
+        if (-not (Test-Path -LiteralPath $basePy)) {
+            & uv venv $baseVenv
+            if ($LASTEXITCODE -ne 0) { throw "uv venv failed with exit code $LASTEXITCODE" }
+        }
+        & uv pip install --python $basePy openpyxl pandas python-docx python-pptx pypdf xlsxwriter pillow pyyaml requests beautifulsoup4 lxml pytest
+        if ($LASTEXITCODE -ne 0) { throw "uv pip install failed with exit code $LASTEXITCODE" }
+        Write-Host "  -> [OK] Shared offline .venv ready at: $baseVenv" -ForegroundColor Green
+    }
 }
 
 # ------------------------------------------------------------
@@ -386,4 +405,7 @@ Write-Host "  1. Paste (Ctrl+V) the copied launch prompt into Gemini Custom"
 Write-Host "     Instructions ('Saved info') OR save it as '@fake-agent'."
 Write-Host "  2. In Work Mode, authorize/select folder: $TargetPath"
 Write-Host "     (Drop daily files into '$TargetPath\workspace\inbox')."
+if (-not (Test-Path -LiteralPath (Join-Path $TargetPath ".venv\Scripts\python.exe"))) {
+    Write-Host "  Tip: Run '.\install.ps1 -InitBaseVenv' (with uv) to pre-build offline .venv & cut network prompts." -ForegroundColor Gray
+}
 Write-Host "============================================================`n" -ForegroundColor DarkCyan
