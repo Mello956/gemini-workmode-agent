@@ -14,6 +14,8 @@ param(
     [switch]$IncludeClaude,
     [ValidateSet("auto", "zh", "en")]
     [string]$PromptLang = "auto",
+    [ValidateSet("gemini-desktop", "claude-desktop", "codex")]
+    [string]$Profile = "gemini-desktop",
     [switch]$InitBaseVenv,
     [switch]$NoPin,
     [switch]$NoClipboard,
@@ -333,6 +335,15 @@ foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\t
     }
 }
 
+$profileTplRel = "templates\profiles\$Profile.md"
+$profileFull = Join-Path $RepoRoot $profileTplRel
+if (-not (Test-Path -LiteralPath $profileFull -PathType Leaf)) {
+    throw "Client profile template not found: '$profileFull'"
+}
+$clientProfileSection = (Read-Utf8File $profileFull).Trim()
+$clientProfileSection = $clientProfileSection.Replace("{{WORKSPACE_PATH}}", $TargetPath)
+$clientProfileSection = $clientProfileSection.Replace("{{WORKSPACE_PATH_POSIX}}", $TargetPathPosix)
+
 function Expand-Template([string]$RelTemplatePath) {
     $fullTpl = Join-Path $RepoRoot $RelTemplatePath
     $raw = Read-Utf8File $fullTpl
@@ -340,6 +351,7 @@ function Expand-Template([string]$RelTemplatePath) {
     $rendered = $rendered.Replace("{{WORKSPACE_PATH_POSIX}}", $TargetPathPosix)
     $rendered = $rendered.Replace("{{DETECTED_TOOLS_SECTION}}", $detectedToolsSection)
     $rendered = $rendered.Replace("{{BROWSER_SKILL_SECTION}}", $browserSkillSection)
+    $rendered = $rendered.Replace("{{CLIENT_PROFILE_SECTION}}", $clientProfileSection)
     return $rendered
 }
 
@@ -349,8 +361,8 @@ $script:BackupDirInitialized = $false
 $script:BackedUpFiles = New-Object System.Collections.Generic.List[object]
 $script:ModifiedFiles = New-Object System.Collections.Generic.List[string]
 
-# Core entry manuals (multi-client compatibility)
-$coreContent = Expand-Template "templates\AGENT_CORE.md.tpl"
+# Core entry manuals (multi-client compatibility; composed from core + selected profile)
+$coreContent = Expand-Template "templates\core\AGENT_CORE.md.tpl"
 $entryFiles = @("GEMINI.md", "AGENTS.md")
 if ($IncludeClaude) {
     $entryFiles += "CLAUDE.md"

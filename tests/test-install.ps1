@@ -282,8 +282,22 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $RepoRoot "templates\base-venv\uv.lock") -PathType Leaf) "T11 templates/base-venv/uv.lock exists"
     Assert-True ($installerSource -match "uv sync --frozen --no-dev") "T11 install.ps1 enforces frozen uv.lock sync for -InitBaseVenv"
 
+    # Test 12: Client profiles decoupling (-Profile default gemini-desktop vs -Profile codex)
+    Write-Host "`n[Test 12] Client profile decoupling (default gemini-desktop vs -Profile codex)..." -ForegroundColor Cyan
+    $defaultGeminiText = [System.IO.File]::ReadAllText($geminiPath, [System.Text.Encoding]::UTF8)
+    Assert-True ($defaultGeminiText.Contains("gemini-desktop")) "T12 default install includes gemini-desktop profile"
+
+    $t12CodexDir = New-IsolatedTempDir "gwa-t12-codex"
+    $ExtraTempDirs.Add($t12CodexDir)
+    $r12Codex = Invoke-Installer @("-TargetPath", $t12CodexDir, "-Profile", "codex", "-NonInteractive", "-NoPin", "-NoClipboard")
+    Assert-True ($r12Codex.ExitCode -eq 0) "T12 -Profile codex install exited with code 0"
+    $codexAgentsText = [System.IO.File]::ReadAllText((Join-Path $t12CodexDir "AGENTS.md"), [System.Text.Encoding]::UTF8)
+    Assert-True ($codexAgentsText.Contains("Codex / CLI Agent")) "T12 codex AGENTS.md includes codex profile section"
+    Assert-True (-not $codexAgentsText.Contains("gemini-desktop")) "T12 codex AGENTS.md excludes gemini-desktop workaround section"
+    Assert-True (-not ($codexAgentsText -match '\{\{[^}]+\}\}')) "T12 codex AGENTS.md has no unresolved placeholders"
+
     Write-Host "`n============================================================" -ForegroundColor DarkCyan
-    Write-Host "  ALL V1.1 SELF-TESTS PASSED (11/11 groups)!" -ForegroundColor Green
+    Write-Host "  ALL V1.1 SELF-TESTS PASSED (12/12 groups)!" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor DarkCyan
     exit 0
 }
