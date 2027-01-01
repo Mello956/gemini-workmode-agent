@@ -230,8 +230,60 @@ try {
     $installerSource = [System.IO.File]::ReadAllText($Installer, [System.Text.Encoding]::UTF8)
     Assert-True ($installerSource -match "Backup path escapes backup root directory") "install.ps1 enforces backup path containment guard"
 
+    # Test 11: Windows Junction escape blocked + LAUNCH_PROMPT.txt managed backup + pinned base-venv lockfile
+    Write-Host "`n[Test 11] Junction escape guard, LAUNCH_PROMPT.txt backup, and pinned base-venv lockfile..." -ForegroundColor Cyan
+    $t11Dir = New-IsolatedTempDir "gwa-t11-harden"
+    $t11Outside = New-IsolatedTempDir "gwa-t11-outside"
+    $ExtraTempDirs.Add($t11Dir)
+    $ExtraTempDirs.Add($t11Outside)
+    New-Item -ItemType Directory -Force -Path $t11Dir | Out-Null
+    New-Item -ItemType Directory -Force -Path $t11Outside | Out-Null
+
+    # Create a Windows Junction at <t11Dir>\skills pointing outside workspace (skip live link check if OS/sandbox blocks creation)
+    $t11SkillsJunction = Join-Path $t11Dir "skills"
+    $junctionCreated = $false
+    try {
+        New-Item -ItemType Junction -Path $t11SkillsJunction -Target $t11Outside -ErrorAction Stop | Out-Null
+        $junctionCreated = $true
+    } catch {
+        Write-Host "  [SKIP] OS/sandbox policy blocked creating Junction in test env: $($_.Exception.Message)" -ForegroundColor DarkYellow
+    }
+    if ($junctionCreated) {
+        $r11Junc = Invoke-Installer @("-TargetPath", $t11Dir, "-NonInteractive", "-NoPin", "-NoClipboard", "-Force")
+        Assert-True ($r11Junc.ExitCode -ne 0) "T11 install fails when skills/ is a Junction escaping workspace"
+        Assert-True ($r11Junc.Output -match "outside workspace boundary") "T11 reported workspace boundary violation for Junction"
+        Assert-True (-not (Test-Path -LiteralPath (Join-Path $t11Outside "code-dev.md"))) "T11 did not write through Junction to outside directory"
+        [System.IO.Directory]::Delete($t11SkillsJunction)
+    } else {
+        Assert-True ($installerSource -match 'LinkType -eq "SymbolicLink" -or \$linkType -eq "Junction"') "T11 install.ps1 checks SymbolicLink/Junction LinkType without flagging OneDrive placeholders"
+    }
+
+    # Verify LAUNCH_PROMPT.txt is preserved without -Force and backed up with -Force
+    $t11PromptDir = New-IsolatedTempDir "gwa-t11-promptbak"
+    $ExtraTempDirs.Add($t11PromptDir)
+    $r11p1 = Invoke-Installer @("-TargetPath", $t11PromptDir, "-NonInteractive", "-NoPin", "-NoClipboard")
+    Assert-True ($r11p1.ExitCode -eq 0) "T11 prompt setup install succeeded"
+    $t11PromptFile = Join-Path $t11PromptDir "LAUNCH_PROMPT.txt"
+    $t11PromptSentinel = "CUSTOM_LAUNCH_PROMPT_SENTINEL"
+    [System.IO.File]::WriteAllText($t11PromptFile, $t11PromptSentinel, $Utf8NoBom)
+
+    $r11p2 = Invoke-Installer @("-TargetPath", $t11PromptDir, "-NonInteractive", "-NoPin", "-NoClipboard")
+    Assert-True ($r11p2.ExitCode -eq 0) "T11 non-interactive re-run without -Force succeeded"
+    Assert-True ([System.IO.File]::ReadAllText($t11PromptFile, [System.Text.Encoding]::UTF8) -eq $t11PromptSentinel) "T11 LAUNCH_PROMPT.txt was preserved without -Force"
+
+    $r11p3 = Invoke-Installer @("-TargetPath", $t11PromptDir, "-NonInteractive", "-NoPin", "-NoClipboard", "-Force")
+    Assert-True ($r11p3.ExitCode -eq 0) "T11 -Force overwrite succeeded"
+    $t11PromptBaks = @(Get-ChildItem -LiteralPath (Join-Path $t11PromptDir ".backups") -Recurse -Filter "LAUNCH_PROMPT.txt" -File)
+    Assert-True ($t11PromptBaks.Count -eq 1) "T11 LAUNCH_PROMPT.txt backup exists under .backups/"
+    Assert-True ([System.IO.File]::ReadAllText($t11PromptBaks[0].FullName, [System.Text.Encoding]::UTF8) -eq $t11PromptSentinel) "T11 backed-up LAUNCH_PROMPT.txt matches previous custom edit"
+
+    # Verify pinned base-venv lockfile exists and install.ps1 uses --frozen
+    Assert-True (Test-Path -LiteralPath (Join-Path $RepoRoot "templates\base-venv\pyproject.toml") -PathType Leaf) "T11 templates/base-venv/pyproject.toml exists"
+    Assert-True (Test-Path -LiteralPath (Join-Path $RepoRoot "templates\base-venv\uv.lock") -PathType Leaf) "T11 templates/base-venv/uv.lock exists"
+    Assert-True ($installerSource -match "uv sync --frozen --no-dev") "T11 install.ps1 enforces frozen uv.lock sync for -InitBaseVenv"
+
     Write-Host "`n============================================================" -ForegroundColor DarkCyan
-    Write-Host "  ALL V1.1 SELF-TESTS PASSED (10/10 groups)!" -ForegroundColor Green
+    Write-Host "  ALL V1.1 SELF-TESTS PASSED (11/11 groups)!" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor DarkCyan
     exit 0
 }

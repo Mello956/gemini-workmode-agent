@@ -14,6 +14,7 @@ param(
     [switch]$IncludeClaude,
     [ValidateSet("auto", "zh", "en")]
     [string]$PromptLang = "auto",
+    [switch]$InitBaseVenv,
     [switch]$NoPin,
     [switch]$NoClipboard,
     [switch]$NonInteractive,
@@ -40,10 +41,63 @@ function Write-Utf8File([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, $Utf8NoBom)
 }
 
-function Test-PathUnderDirectory([string]$CandidatePath, [string]$BaseDirectory) {
+function Resolve-LinkTargetPath([string]$LinkPath, [object]$RawTarget) {
+    $targetStr = if ($RawTarget -is [System.Array]) { [string]$RawTarget[0] } else { [string]$RawTarget }
+    if ([string]::IsNullOrWhiteSpace($targetStr)) {
+        return $null
+    }
+    if ($targetStr.StartsWith('\??\')) {
+        $targetStr = $targetStr.Substring(4)
+    } elseif ($targetStr.StartsWith('\\?\')) {
+        $targetStr = $targetStr.Substring(4)
+    }
+    if (-not [System.IO.Path]::IsPathRooted($targetStr)) {
+        $parentDir = Split-Path -Parent $LinkPath
+        $targetStr = Join-Path $parentDir $targetStr
+    }
+    return [System.IO.Path]::GetFullPath($targetStr)
+}
+
+function Test-PathUnderDirectory([string]$CandidatePath, [string]$BaseDirectory, [int]$Depth = 0) {
+    if ($Depth -gt 8) {
+        return $false
+    }
     $fullCandidate = [System.IO.Path]::GetFullPath($CandidatePath)
-    $fullBase = [System.IO.Path]::GetFullPath($BaseDirectory).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-    return $fullCandidate.StartsWith($fullBase, [System.StringComparison]::OrdinalIgnoreCase)
+    $fullBaseTrim = [System.IO.Path]::GetFullPath($BaseDirectory).TrimEnd('\', '/')
+    $fullBase = $fullBaseTrim + [System.IO.Path]::DirectorySeparatorChar
+    if (-not $fullCandidate.StartsWith($fullBase, [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $false
+    }
+
+    # Walk existing ancestors from candidate up to BaseDirectory.
+    # Only treat LinkType SymbolicLink/Junction as links so OneDrive cloud placeholders
+    # (which carry ReparsePoint attribute but empty LinkType) are not false-flagged.
+    $probe = $fullCandidate
+    while ($probe -and ($probe.Length -gt $fullBaseTrim.Length)) {
+        if (Test-Path -LiteralPath $probe) {
+            $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item) {
+                $linkType = $item.LinkType
+                if ($linkType -eq "SymbolicLink" -or $linkType -eq "Junction") {
+                    $resolvedTarget = Resolve-LinkTargetPath -LinkPath $probe -RawTarget $item.Target
+                    if ([string]::IsNullOrWhiteSpace($resolvedTarget)) {
+                        return $false
+                    }
+                    $rem = $fullCandidate.Substring($probe.Length).TrimStart('\', '/')
+                    $effectiveTarget = if ([string]::IsNullOrWhiteSpace($rem)) { $resolvedTarget } else { Join-Path $resolvedTarget $rem }
+                    if (-not (Test-PathUnderDirectory -CandidatePath $effectiveTarget -BaseDirectory $BaseDirectory -Depth ($Depth + 1))) {
+                        return $false
+                    }
+                }
+            }
+        }
+        $parent = Split-Path -Parent $probe
+        if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $probe) {
+            break
+        }
+        $probe = $parent
+    }
+    return $true
 }
 
 function Resolve-UniqueBackupRoot([string]$WorkspacePath) {
@@ -271,6 +325,9 @@ Write-Step "4/6" "Rendering workspace manuals and skills (UTF-8 no BOM)..."
 # Ensure workspace folders exist without deleting existing user files
 foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\tmp-browser")) {
     $dirPath = Join-Path $TargetPath $sub
+    if (-not (Test-PathUnderDirectory -CandidatePath $dirPath -BaseDirectory $TargetPath)) {
+        throw "Refusing to use directory outside workspace boundary: '$dirPath'"
+    }
     if (-not (Test-Path -LiteralPath $dirPath)) {
         New-Item -ItemType Directory -Force -Path $dirPath | Out-Null
     }
@@ -367,7 +424,38 @@ if ($resolvedLang -eq "auto") {
 $promptTplRel = if ($resolvedLang -eq "zh") { "prompts\launch-prompt.zh.txt" } else { "prompts\launch-prompt.en.txt" }
 $launchPrompt = (Expand-Template $promptTplRel).Trim()
 $savedPromptFile = Join-Path $TargetPath "LAUNCH_PROMPT.txt"
-Write-Utf8File $savedPromptFile ($launchPrompt + "`r`n")
+[void](Write-ManagedFile -Path $savedPromptFile -Content ($launchPrompt + "`r`n") -RelativePath "LAUNCH_PROMPT.txt")
+
+if ($InitBaseVenv) {
+    Write-Host "`n[OPT] Initializing pinned offline base .venv via uv.lock..." -ForegroundColor Cyan
+    $baseVenvProject = Join-Path $RepoRoot "templates\base-venv"
+    $baseVenvLock = Join-Path $baseVenvProject "uv.lock"
+    if (-not (Test-CliTool "uv")) {
+        throw "Cannot run -InitBaseVenv because 'uv' CLI was not found in PATH."
+    }
+    if (-not (Test-Path -LiteralPath $baseVenvLock -PathType Leaf)) {
+        throw "Pinned lockfile not found: '$baseVenvLock'"
+    }
+    $venvDir = Join-Path $TargetPath ".venv"
+    if (-not (Test-PathUnderDirectory -CandidatePath $venvDir -BaseDirectory $TargetPath)) {
+        throw "Refusing to initialize .venv outside workspace boundary: '$venvDir'"
+    }
+    $prevUvEnv = $env:UV_PROJECT_ENVIRONMENT
+    try {
+        $env:UV_PROJECT_ENVIRONMENT = $venvDir
+        & uv sync --frozen --no-dev --project $baseVenvProject
+        if ($LASTEXITCODE -ne 0) {
+            throw "uv sync --frozen failed with exit code $LASTEXITCODE"
+        }
+        Write-Host "  -> [OK] Base .venv initialized from pinned uv.lock at: $venvDir" -ForegroundColor Green
+    } finally {
+        if ($null -eq $prevUvEnv) {
+            Remove-Item Env:UV_PROJECT_ENVIRONMENT -ErrorAction SilentlyContinue
+        } else {
+            $env:UV_PROJECT_ENVIRONMENT = $prevUvEnv
+        }
+    }
+}
 
 if (-not $NoClipboard) {
     try {
