@@ -197,3 +197,74 @@ def test_migrate_secrets_falls_back_to_secret_file_when_keyring_unavailable(
     raw_after = json.loads(cfg_file.read_text(encoding="utf-8"))
     assert "totp_secret" not in raw_after["auth"]
     assert load_config(cfg_file).auth.totp_secret == original_secret
+
+
+def test_tier1b_writable_code_root_with_interpreter_requires_explicit_opt_in(tmp_path: Path) -> None:
+    from remote_mcp.config import AppConfig, CommandPreset, FeatureFlags, RootConfig, SafeCommandsConfig, StorageConfig
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    scripts_ro = tmp_path / "scripts_ro"
+    scripts_ro.mkdir()
+
+    base_kwargs = dict(
+        storage=StorageConfig(
+            data_dir=str(tmp_path / "data"),
+            audit_log_path=str(tmp_path / "data" / "audit.jsonl"),
+            auth_db_path=str(tmp_path / "data" / "oauth.db"),
+        ),
+        auth=AuthConfig(password_hash=hash_password("Tier1BGuard#2027", n=1 << 14)),
+        features=FeatureFlags(enable_tier3_safe_cmd=True),
+    )
+
+    # Default (dangerously_allow_writable_script_exec=False) MUST reject Tier 1B RCE combo
+    with pytest.raises(ValidationError, match="Tier 1B"):
+        AppConfig(
+            **base_kwargs,
+            roots=[RootConfig(id="workspace", path=str(ws), mode="rw", allow_code_write=True)],
+            safe_commands=SafeCommandsConfig(
+                presets={
+                    "run_py": CommandPreset(
+                        argv=["python", "-X", "utf8"],
+                        allowed_roots=["workspace"],
+                        allow_rel_path_arg=True,
+                    )
+                }
+            ),
+        )
+
+    # Tier 1A (separate read-only scripts root) MUST be allowed
+    cfg_1a = AppConfig(
+        **base_kwargs,
+        roots=[
+            RootConfig(id="workspace", path=str(ws), mode="rw", allow_code_write=True),
+            RootConfig(id="scripts", path=str(scripts_ro), mode="ro"),
+        ],
+        safe_commands=SafeCommandsConfig(
+            presets={
+                "run_py": CommandPreset(
+                    argv=["python", "-X", "utf8"],
+                    allowed_roots=["scripts"],
+                    allow_rel_path_arg=True,
+                )
+            }
+        ),
+    )
+    assert cfg_1a.safe_commands.dangerously_allow_writable_script_exec is False
+
+    # Explicit opt-in MUST be allowed
+    cfg_1b = AppConfig(
+        **base_kwargs,
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw", allow_code_write=True)],
+        safe_commands=SafeCommandsConfig(
+            dangerously_allow_writable_script_exec=True,
+            presets={
+                "run_py": CommandPreset(
+                    argv=["python", "-X", "utf8"],
+                    allowed_roots=["workspace"],
+                    allow_rel_path_arg=True,
+                )
+            },
+        ),
+    )
+    assert cfg_1b.safe_commands.dangerously_allow_writable_script_exec is True

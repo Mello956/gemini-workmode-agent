@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
 from remote_mcp.config import AppConfig
 from remote_mcp.security.audit import AuditLogger
@@ -26,8 +27,25 @@ from remote_mcp.security.path_guard import PathGuard, PathGuardError
 from remote_mcp.security.secret_scanner import (
     build_secret_block_payload,
     is_path_secret_scan_allowlisted,
+    mask_line_secrets_for_search,
     redact_line_secrets,
     scan_lines_for_secrets,
+)
+
+READ_ONLY_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False)
+
+DEFAULT_SKIP_WALK_DIRS = frozenset(
+    {
+        ".backups",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".git",
+    }
 )
 
 
@@ -60,14 +78,14 @@ def register_read_tools(
 ) -> None:
     """Register Tier 1 read-only discovery, reading, and search tools."""
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def list_roots() -> str:
         """List all whitelisted root directories configured on the host machine."""
         roots = guard.list_roots()
         audit.record(event_type="tool_call", action="list_roots", status="ok", detail={"count": len(roots)})
         return json.dumps({"roots": roots}, ensure_ascii=False, indent=2)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def bootstrap_workspace(root_id: str = "") -> str:
         """One-shot workspace bootstrap: loads roots, master manual (GEMINI.md/AGENTS.md),
         available skill filenames under skills/ (for on-demand loading), and inbox file listing.
@@ -200,7 +218,7 @@ def register_read_tools(
         )
         return json.dumps(payload, ensure_ascii=False, indent=2)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def list_files(
         root_id: str,
         rel_path: str = "",
@@ -237,6 +255,8 @@ def register_read_tools(
 
             kept_dirs: list[str] = []
             for d in sorted(dirs):
+                if d.lower() in DEFAULT_SKIP_WALK_DIRS:
+                    continue
                 d_abs = cur_path / d
                 if not guard.is_abs_contained(target.root_abs, d_abs):
                     continue
@@ -290,7 +310,7 @@ def register_read_tools(
             indent=2,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def read_file(
         root_id: str,
         rel_path: str,
@@ -437,7 +457,7 @@ def register_read_tools(
         )
         return json.dumps(payload, ensure_ascii=False)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def search_text(
         root_id: str,
         query: str,
@@ -479,13 +499,16 @@ def register_read_tools(
                 "--max-filesize",
                 "2M",
                 "--max-count",
-                str(probe_limit),
+                str(max(probe_limit * 5, 200)),
             ]
             if not case_sensitive:
                 argv.append("--ignore-case")
             if file_glob.strip():
                 argv.extend(["--glob", file_glob.strip()])
-            argv.extend(["--glob", "!.backups/**"])
+            explicit_parts = {p.lower() for p in target.rel_posix.split("/") if p}
+            for skip_dir in sorted(DEFAULT_SKIP_WALK_DIRS):
+                if skip_dir not in explicit_parts:
+                    argv.extend(["--glob", f"!{skip_dir}/**"])
             argv.extend(["--", query, str(target.abs_path)])
             try:
                 proc = subprocess.Popen(
@@ -541,7 +564,13 @@ def register_read_tools(
                         line_no = int(data.get("line_number") or 0)
                         snippet = str((data.get("lines") or {}).get("text") or "").rstrip("\r\n")
                         if not is_path_secret_scan_allowlisted(root_id, rel_str, config.security.secret_scan_allowlist):
-                            snippet, _ = redact_line_secrets(line_no, snippet)
+                            redacted_line, masked_line, had_findings = mask_line_secrets_for_search(line_no, snippet)
+                            if had_findings:
+                                check_needle = query if case_sensitive else query.lower()
+                                check_hay = masked_line if case_sensitive else masked_line.lower()
+                                if check_needle not in check_hay:
+                                    continue
+                                snippet = redacted_line
                         matches.append({"path": rel_str, "line": line_no, "text": snippet[:300]})
                 finally:
                     timer.cancel()
@@ -566,7 +595,7 @@ def register_read_tools(
                         d
                         for d in sorted(dirs)
                         if guard.is_abs_contained(target.root_abs, cur_p / d)
-                        and d.lower() != ".backups"
+                        and d.lower() not in DEFAULT_SKIP_WALK_DIRS
                         and not guard.is_rel_denied(
                             [p for p in os.path.relpath(str(cur_p / d), str(target.root_abs)).replace("\\", "/").split("/") if p and p != "."],
                             for_write=False,
@@ -601,7 +630,12 @@ def register_read_tools(
                             if needle in hay:
                                 snippet_text = line.rstrip("\r\n")
                                 if not is_path_secret_scan_allowlisted(root_id, rel_str, config.security.secret_scan_allowlist):
-                                    snippet_text, _ = redact_line_secrets(idx, snippet_text)
+                                    redacted_line, masked_line, had_findings = mask_line_secrets_for_search(idx, snippet_text)
+                                    if had_findings:
+                                        check_hay = masked_line if case_sensitive else masked_line.lower()
+                                        if needle not in check_hay:
+                                            continue
+                                        snippet_text = redacted_line
                                 matches.append({"path": rel_str, "line": idx, "text": snippet_text[:300]})
                                 if len(matches) >= probe_limit:
                                     break

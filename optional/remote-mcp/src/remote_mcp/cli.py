@@ -45,12 +45,13 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         return 2
 
     app = create_app(config)
+    use_proxy_headers = config.server.trusted_proxy_mode == "xff"
     uvicorn.run(
         app,
         host=config.server.host,
         port=config.server.port,
-        proxy_headers=True,
-        forwarded_allow_ips="127.0.0.1,::1",
+        proxy_headers=use_proxy_headers,
+        forwarded_allow_ips="127.0.0.1,::1" if use_proxy_headers else None,
         log_level=args.log_level,
     )
     return 0

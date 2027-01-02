@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hmac
 import html
+import ipaddress
 from urllib.parse import parse_qs
 
 import anyio
@@ -21,9 +22,10 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from remote_mcp.auth.provider import LocalOAuthProvider
 from remote_mcp.auth.store import PendingAuthRequest
-from remote_mcp.config import verify_password, verify_totp_step
+from remote_mcp.config import ServerConfig, verify_password, verify_totp_step
 
 MAX_LOGIN_FORM_BYTES = 8192
+LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "localhost", "unknown"})
 
 SECURITY_HEADERS = {
     "Cache-Control": "no-store, no-cache, must-revalidate",
@@ -36,10 +38,24 @@ SECURITY_HEADERS = {
 }
 
 
-def _client_bucket(request: Request) -> str:
-    """Use transport peer IP (after uvicorn trusted proxy handling); never trust raw spoofed headers."""
-    peer = request.client.host if request.client and request.client.host else "unknown"
+def _client_bucket(request: Request, server_cfg: ServerConfig | None = None) -> str:
+    """Resolve client IP bucket according to configured trusted_proxy_mode."""
+    peer = (request.client.host if request.client and request.client.host else "unknown").strip()
+    mode = server_cfg.trusted_proxy_mode if server_cfg is not None else "none"
+    if mode == "cloudflare" and peer in ("127.0.0.1", "::1"):
+        cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+        if cf_ip:
+            try:
+                parsed_ip = ipaddress.ip_address(cf_ip)
+                return f"ip:{parsed_ip}"
+            except ValueError:
+                pass
     return f"ip:{peer}"
+
+
+def _is_loopback_bucket(bucket: str) -> bool:
+    peer = bucket[3:].lower() if bucket.startswith("ip:") else bucket.lower()
+    return peer in LOOPBACK_PEERS
 
 
 def _render_login_html(
@@ -157,9 +173,12 @@ def _render_error_page(title: str, message: str, status_code: int = 400) -> HTML
 def build_login_handlers(provider: LocalOAuthProvider):
     """Create Starlette GET/POST /login endpoint handler bound to provider."""
     auth_lock = anyio.Lock()
+    loopback_failures = 0
 
     async def login_endpoint(request: Request) -> Response:
+        nonlocal loopback_failures
         auth_cfg = provider.config.auth
+        server_cfg = provider.config.server
         store = provider.store
         audit = provider.audit
 
@@ -215,25 +234,27 @@ def build_login_handlers(provider: LocalOAuthProvider):
                 redirect_url = provider.deny_pending_request(req_id)
                 return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
 
-            ip_bucket = _client_bucket(request)
-            lock_rem = store.get_lockout_remaining(ip_bucket)
-            if lock_rem > 0:
-                audit.record(
-                    event_type="security_block",
-                    action="login_lockout",
-                    status="denied",
-                    client_id=pending.client_id,
-                    detail={"bucket": ip_bucket, "remaining_seconds": lock_rem},
-                )
-                return HTMLResponse(
-                    _render_login_html(
-                        pending,
-                        totp_enabled=auth_cfg.totp_enabled,
-                        error_message=f"认证错误次数过多，已锁定当前来源。请在 {lock_rem} 秒后重试。",
-                    ),
-                    status_code=429,
-                    headers=SECURITY_HEADERS,
-                )
+            ip_bucket = _client_bucket(request, server_cfg)
+            is_loopback = _is_loopback_bucket(ip_bucket)
+            if not is_loopback:
+                lock_rem = store.get_lockout_remaining(ip_bucket)
+                if lock_rem > 0:
+                    audit.record(
+                        event_type="security_block",
+                        action="login_lockout",
+                        status="denied",
+                        client_id=pending.client_id,
+                        detail={"bucket": ip_bucket, "remaining_seconds": lock_rem},
+                    )
+                    return HTMLResponse(
+                        _render_login_html(
+                            pending,
+                            totp_enabled=auth_cfg.totp_enabled,
+                            error_message=f"认证错误次数过多，已锁定当前来源。请在 {lock_rem} 秒后重试。",
+                        ),
+                        status_code=429,
+                        headers=SECURITY_HEADERS,
+                    )
 
             pw_ok = await anyio.to_thread.run_sync(verify_password, password, auth_cfg.password_hash)
 
@@ -249,11 +270,16 @@ def build_login_handlers(provider: LocalOAuthProvider):
                         totp_replayed = True
 
             if not (pw_ok and totp_ok):
-                ip_fails, ip_lock = store.record_login_failure(
-                    ip_bucket,
-                    max_failures=auth_cfg.max_login_failures,
-                    lockout_seconds=auth_cfg.lockout_seconds,
-                )
+                if is_loopback:
+                    loopback_failures += 1
+                    ip_fails = loopback_failures
+                    ip_lock = 0
+                else:
+                    ip_fails, ip_lock = store.record_login_failure(
+                        ip_bucket,
+                        max_failures=auth_cfg.max_login_failures,
+                        lockout_seconds=auth_cfg.lockout_seconds,
+                    )
                 req_fails, req_invalidated = store.increment_pending_failure(
                     req_id,
                     max_failures=auth_cfg.max_login_failures,
@@ -265,6 +291,7 @@ def build_login_handlers(provider: LocalOAuthProvider):
                     client_id=pending.client_id,
                     detail={
                         "bucket": ip_bucket,
+                        "is_loopback": is_loopback,
                         "failures": ip_fails,
                         "req_failures": req_fails,
                         "req_invalidated": req_invalidated,
@@ -273,6 +300,8 @@ def build_login_handlers(provider: LocalOAuthProvider):
                         "totp_replayed": totp_replayed,
                     },
                 )
+                if is_loopback:
+                    await anyio.sleep(min(0.5 * (2 ** min(ip_fails, 4)), 5.0))
                 if req_invalidated:
                     return _render_error_page(
                         "授权请求已作废",
@@ -286,7 +315,8 @@ def build_login_handlers(provider: LocalOAuthProvider):
                     msg = "该 6 位动态验证码已被使用，请等待下一组新验证码再试。"
                     code = 403
                 else:
-                    left = max(0, auth_cfg.max_login_failures - max(ip_fails, req_fails))
+                    left_basis = req_fails if is_loopback else max(ip_fails, req_fails)
+                    left = max(0, auth_cfg.max_login_failures - left_basis)
                     msg = f"主密码或动态验证码不正确（还可尝试 {left} 次）。"
                     code = 403
                 return HTMLResponse(
@@ -295,7 +325,10 @@ def build_login_handlers(provider: LocalOAuthProvider):
                     headers=SECURITY_HEADERS,
                 )
 
-            store.clear_login_failures(ip_bucket)
+            if is_loopback:
+                loopback_failures = 0
+            else:
+                store.clear_login_failures(ip_bucket)
             redirect_url = provider.approve_pending_request(req_id)
             return RedirectResponse(url=redirect_url, status_code=302, headers=SECURITY_HEADERS)
 

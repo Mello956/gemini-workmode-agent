@@ -89,10 +89,21 @@ SECRET_RULES: tuple[SecretRule, ...] = (
         pattern=re.compile(r"\bxox[baprs]-[0-9A-Za-z\-]{10,}\b"),
     ),
     SecretRule(
+        rule_id="JWT_TOKEN",
+        description="JSON Web Token (JWT)",
+        pattern=re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    ),
+    SecretRule(
+        rule_id="CONNECTION_URI_SECRET",
+        description="Connection URI with embedded password",
+        pattern=re.compile(r"""\b[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@'"]+:([^\s@/'"]{6,})@[^\s'"]+"""),
+        group=1,
+    ),
+    SecretRule(
         rule_id="GENERIC_SECRET_ASSIGNMENT",
         description="Hardcoded secret/password/API key assignment",
         pattern=re.compile(
-            r"""(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|private[_-]?key|db[_-]?password|database[_-]?password|client[_-]?secret)\s*[:=]\s*["']([A-Za-z0-9_\-/.+=]{16,})["']"""
+            r"""(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|bearer[_-]?token|bot[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|webhook[_-]?secret|jwt[_-]?secret|(?:db|database|master|admin|root|user)?[_-]?password|passwd|pwd)\s*[:=]\s*["']([^\s"']{12,})["']"""
         ),
         group=1,
     ),
@@ -174,6 +185,39 @@ def redact_line_secrets(line_no: int, text: str) -> tuple[str, list[SecretFindin
 
         out = rule.pattern.sub(_repl, out)
     return out, findings
+
+
+def mask_line_secrets_for_search(line_no: int, text: str) -> tuple[str, str, bool]:
+    """Return (redacted_display_line, masked_null_line, had_findings) to prevent blind search oracles."""
+    if INLINE_IGNORE_MARKER in text:
+        return text, text, False
+
+    redacted_out = text
+    masked_out = text
+    had_findings = False
+
+    for rule in SECRET_RULES:
+        def _make_repl(is_null: bool):
+            def _repl(match: re.Match[str]) -> str:
+                nonlocal had_findings
+                val = match.group(rule.group)
+                if rule.rule_id == "GENERIC_SECRET_ASSIGNMENT" and _looks_like_placeholder(val):
+                    return match.group(0)
+                if not is_null:
+                    had_findings = True
+                token = "\x00" if is_null else f"[REDACTED:{rule.rule_id}]"
+                if rule.group == 0:
+                    return token
+                full = match.group(0)
+                start = match.start(rule.group) - match.start(0)
+                end = match.end(rule.group) - match.start(0)
+                return full[:start] + token + full[end:]
+            return _repl
+
+        redacted_out = rule.pattern.sub(_make_repl(False), redacted_out)
+        masked_out = rule.pattern.sub(_make_repl(True), masked_out)
+
+    return redacted_out, masked_out, had_findings
 
 
 def build_secret_block_payload(

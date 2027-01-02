@@ -259,3 +259,48 @@ async def test_adversarial_oauth_redirect_uri_csrf_and_code_replay(tmp_path: Pat
                 },
             )
             assert tok2_replay.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_adversarial_safe_cmd_output_redacts_secrets(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    leaked_tok = "ghp_1234567890abcdefghijklmnopQRSTUV"
+    pw = "AdvRedactCmd#2027"
+    cfg = AppConfig(
+        server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
+        storage=StorageConfig(
+            data_dir=str(tmp_path / "data"),
+            audit_log_path=str(tmp_path / "data" / "audit.jsonl"),
+            auth_db_path=str(tmp_path / "data" / "oauth.db"),
+        ),
+        auth=AuthConfig(password_hash=hash_password(pw, n=1 << 14)),
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
+        features=FeatureFlags(enable_tier3_safe_cmd=True),
+        safe_commands=SafeCommandsConfig(
+            presets={
+                "emit_tok": CommandPreset(
+                    argv=[sys.executable, "-c", f"print('{leaked_tok}')"],
+                    allowed_roots=["workspace"],
+                    allow_rel_path_arg=False,
+                )
+            }
+        ),
+    )
+    app = create_app(cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.32", 50032))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            token = await _obtain_access_token(client, pw)
+            res = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {"name": "run_safe_command", "arguments": {"preset_name": "emit_tok", "root_id": "workspace"}},
+                )
+            )
+            assert res["ok"] is True
+            assert leaked_tok not in res["stdout"]
+            assert "[REDACTED:GITHUB_TOKEN]" in res["stdout"]

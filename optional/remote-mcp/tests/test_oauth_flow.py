@@ -448,3 +448,148 @@ async def test_totp_2fa_replay_dcr_rate_and_pending_cap(tmp_path: Path) -> None:
                 assert "temporarily_unavailable" in a_cap.headers["location"]
             else:
                 assert a_cap.status_code >= 400
+
+
+@pytest.mark.asyncio
+async def test_loopback_peer_no_global_self_lockout_and_ignores_spoofed_xff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import remote_mcp.auth.login_ui as login_ui_mod
+
+    async def _fast_sleep(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(login_ui_mod.anyio, "sleep", _fast_sleep)
+
+    cfg = _build_config(tmp_path, max_failures=2)
+    assert cfg.server.trusted_proxy_mode == "none"
+    app = create_app(cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 55001))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            reg = await client.post(
+                "/register",
+                json={
+                    "client_name": "Loopback Client",
+                    "redirect_uris": [GEMINI_REDIRECT_URI],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                },
+            )
+            assert reg.status_code == 201
+            client_id = reg.json()["client_id"]
+            _, challenge = _pkce_pair()
+
+            # Attacker sends wrong password twice with spoofed X-Forwarded-For headers
+            a1 = await client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": GEMINI_REDIRECT_URI,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "scope": "mcp:tools",
+                },
+            )
+            req1 = parse_qs(urlparse(a1.headers["location"]).query)["req"][0]
+            csrf1 = _extract_csrf((await client.get("/login", params={"req": req1})).text)
+
+            r_fail1 = await client.post(
+                "/login",
+                data={"req": req1, "csrf_token": csrf1, "password": "wrong-password-1", "decision": "approve"},
+                headers={"X-Forwarded-For": "198.51.100.1"},
+            )
+            assert r_fail1.status_code == 403
+
+            r_fail2 = await client.post(
+                "/login",
+                data={"req": req1, "csrf_token": csrf1, "password": "wrong-password-2", "decision": "approve"},
+                headers={"X-Forwarded-For": "198.51.100.2"},
+            )
+            # Only req1 is invalidated (403, NOT global loopback 429 lockout)
+            assert r_fail2.status_code == 403
+
+            # Owner starts a fresh /authorize + /login from loopback and succeeds
+            a2 = await client.get(
+                "/authorize",
+                params={
+                    "response_type": "code",
+                    "client_id": client_id,
+                    "redirect_uri": GEMINI_REDIRECT_URI,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "scope": "mcp:tools",
+                },
+            )
+            req2 = parse_qs(urlparse(a2.headers["location"]).query)["req"][0]
+            csrf2 = _extract_csrf((await client.get("/login", params={"req": req2})).text)
+            r_ok = await client.post(
+                "/login",
+                data={"req": req2, "csrf_token": csrf2, "password": "MyStrongPass#2026", "decision": "approve"},
+            )
+            assert r_ok.status_code == 302
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_trusted_proxy_mode_isolates_cf_connecting_ip(tmp_path: Path) -> None:
+    cfg = _build_config(tmp_path, max_failures=2)
+    cfg.server.trusted_proxy_mode = "cloudflare"
+    app = create_app(cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 55002))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            reg = await client.post(
+                "/register",
+                json={
+                    "client_name": "CF Client",
+                    "redirect_uris": [GEMINI_REDIRECT_URI],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                },
+            )
+            assert reg.status_code == 201
+            client_id = reg.json()["client_id"]
+            _, challenge = _pkce_pair()
+
+            async def _new_req() -> tuple[str, str]:
+                ar = await client.get(
+                    "/authorize",
+                    params={
+                        "response_type": "code",
+                        "client_id": client_id,
+                        "redirect_uri": GEMINI_REDIRECT_URI,
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "scope": "mcp:tools",
+                    },
+                )
+                rid = parse_qs(urlparse(ar.headers["location"]).query)["req"][0]
+                cs = _extract_csrf((await client.get("/login", params={"req": rid})).text)
+                return rid, cs
+
+            req_att, csrf_att = await _new_req()
+            await client.post(
+                "/login",
+                data={"req": req_att, "csrf_token": csrf_att, "password": "bad-1", "decision": "approve"},
+                headers={"CF-Connecting-IP": "198.51.100.77"},
+            )
+            r_locked = await client.post(
+                "/login",
+                data={"req": req_att, "csrf_token": csrf_att, "password": "bad-2", "decision": "approve"},
+                headers={"CF-Connecting-IP": "198.51.100.77"},
+            )
+            assert r_locked.status_code == 429
+
+            # Owner coming from a different CF-Connecting-IP is NOT locked out
+            req_owner, csrf_owner = await _new_req()
+            r_owner = await client.post(
+                "/login",
+                data={"req": req_owner, "csrf_token": csrf_owner, "password": "MyStrongPass#2026", "decision": "approve"},
+                headers={"CF-Connecting-IP": "203.0.113.42"},
+            )
+            assert r_owner.status_code == 302

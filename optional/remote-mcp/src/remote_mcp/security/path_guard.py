@@ -123,8 +123,6 @@ SOURCE_CODE_EXTENSIONS = frozenset(
         ".css",
         ".scss",
         ".less",
-        ".html",
-        ".htm",
     }
 )
 
@@ -152,6 +150,15 @@ GLOBAL_WRITE_PROTECTED_DIR_NAMES = frozenset(
     {
         ".backups",
         ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
         ".vscode",
         ".agents",
         ".claude",
@@ -175,6 +182,8 @@ GLOBAL_WRITE_PROTECTED_FILE_GLOBS = (
     "sitecustomize.py",
     "usercustomize.py",
     ".gitmodules",
+    ".gitattributes",
+    ".pre-commit-config.yaml",
     "desktop.ini",
     "clean-tmp.ps1",
     "*.ps1",

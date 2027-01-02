@@ -172,6 +172,12 @@ def test_source_code_files_with_secret_keywords_not_false_blocked(tmp_path: Path
         "workspace/outbox/setup.inf",
         "workspace/outbox/app.jar",
         "workspace/outbox/help.chm",
+        ".venv/Lib/site-packages/pkg.py",
+        "venv/lib/python3.12/site-packages/evil.py",
+        "node_modules/pkg/index.js",
+        "__pycache__/mod.cpython-312.pyc",
+        ".gitattributes",
+        ".pre-commit-config.yaml",
     ],
 )
 def test_global_write_protected_files_blocked_even_with_allow_code_write(
@@ -221,6 +227,19 @@ def test_allow_code_write_per_root_policy(tmp_path: Path, code_file: str) -> Non
 
     allowed = guard.resolve("code", code_file, require_write=True)
     assert allowed.rel_posix == code_file
+
+
+@pytest.mark.parametrize("html_secret", ["passwords.html", "oauth_tokens.htm"])
+def test_sensitive_html_files_blocked_for_read_and_write(tmp_path: Path, html_secret: str) -> None:
+    guard, _, code_ws, _ = _make_guard(tmp_path)
+    p = code_ws / html_secret
+    p.write_text("<html>secret</html>", encoding="utf-8")
+    with pytest.raises(PathGuardError) as read_exc:
+        guard.resolve("code", html_secret, require_write=False, must_exist=True)
+    assert read_exc.value.code == "SENSITIVE_PATH"
+    with pytest.raises(PathGuardError) as write_exc:
+        guard.resolve("code", html_secret, require_write=True)
+    assert write_exc.value.code in ("SENSITIVE_PATH", "WRITE_PROTECTED")
 
 
 def test_root_config_rejects_system_subtrees_and_storage_overlap(tmp_path: Path) -> None:

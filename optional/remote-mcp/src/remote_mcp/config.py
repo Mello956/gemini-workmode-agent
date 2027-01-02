@@ -201,6 +201,7 @@ class ServerConfig(BaseModel):
     public_base_url: str = "http://127.0.0.1:8787"
     mcp_path: str = "/mcp"
     allowed_hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1", "localhost"])
+    trusted_proxy_mode: Literal["none", "cloudflare", "xff"] = "none"
 
     @field_validator("public_base_url")
     @classmethod
@@ -386,6 +387,7 @@ class BrowserToolsConfig(BaseModel):
     max_text_chars: int = Field(default=30000, ge=1000, le=200000)
     max_url_length: int = Field(default=1024, ge=64, le=4096)
     allowed_domains: list[str] = Field(default_factory=list)
+    use_ego_browser: bool = False  # Opt-in only: reuses local browser session/cookies for dynamic JS rendering
 
 
 class CommandPreset(BaseModel):
@@ -424,9 +426,15 @@ def _default_safe_presets() -> dict[str, "CommandPreset"]:
     }
 
 
+INTERPRETER_STEMS = frozenset(
+    {"python", "python3", "py", "pwsh", "powershell", "cmd", "bash", "sh", "node", "deno", "bun", "uv"}
+)
+
+
 class SafeCommandsConfig(BaseModel):
     timeout_seconds: int = Field(default=60, ge=5, le=300)
     max_output_bytes: int = Field(default=32768, ge=1024, le=262144)
+    dangerously_allow_writable_script_exec: bool = False
     presets: dict[str, CommandPreset] = Field(default_factory=_default_safe_presets)
 
 
@@ -467,6 +475,26 @@ class AppConfig(BaseModel):
                 raise ValueError(
                     "features.enable_tier2_browser=true requires at least one valid domain in browser_tools.allowed_domains."
                 )
+
+        # 3. Block Tier 1B (writable code root + interpreter preset accepting rel_path arg) unless explicitly opted in
+        if self.features.enable_tier3_safe_cmd and not self.safe_commands.dangerously_allow_writable_script_exec:
+            roots_by_id = {r.id: r for r in self.roots}
+            for preset_name, preset in self.safe_commands.presets.items():
+                if not preset.allow_rel_path_arg:
+                    continue
+                exe_stem = Path(preset.argv[0]).stem.lower()
+                if exe_stem not in INTERPRETER_STEMS:
+                    continue
+                for rid in preset.allowed_roots:
+                    root_cfg = roots_by_id.get(rid)
+                    if root_cfg is not None and root_cfg.mode == "rw" and root_cfg.allow_code_write:
+                        raise ValueError(
+                            f"Refusing unsafe Tier 1B config: preset '{preset_name}' ({preset.argv[0]}) "
+                            f"accepts relative path arguments on writable code root '{rid}' "
+                            "(mode='rw', allow_code_write=true). Use Tier 1A by placing scripts in a separate "
+                            "read-only root (mode='ro'), or explicitly set "
+                            "safe_commands.dangerously_allow_writable_script_exec=true if you accept remote RCE risk."
+                        )
 
         return self
 

@@ -10,11 +10,14 @@ import time
 from collections import deque
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
 from remote_mcp.config import AppConfig
 from remote_mcp.security.audit import AuditLogger
 from remote_mcp.security.backup import BackupWriteError, safe_write_utf8_file
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
+
+WRITE_TOOL_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 
 class WriteRateLimiter:
@@ -47,7 +50,7 @@ def register_write_tools(
     """Register Tier 2 file creation and exact-match editing tools."""
     write_limiter = limiter or WriteRateLimiter(config.security.write_rate_limit_per_minute)
 
-    @mcp.tool()
+    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
     def write_file(root_id: str, rel_path: str, content: str) -> str:
         """Create or overwrite a UTF-8 (no BOM) text file inside an 'rw' root.
 
@@ -125,7 +128,7 @@ def register_write_tools(
             ensure_ascii=False,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=WRITE_TOOL_ANNOTATIONS)
     def edit_file(
         root_id: str,
         rel_path: str,
@@ -188,12 +191,13 @@ def register_write_tools(
         uses_crlf = "\r\n" in original
         eff_target = target
         eff_replacement = replacement
-        if uses_crlf and "\r\n" not in target and "\n" in target:
-            cand_target = target.replace("\n", "\r\n")
-            if cand_target in original:
-                eff_target = cand_target
-                if "\r\n" not in replacement and "\n" in replacement:
-                    eff_replacement = replacement.replace("\n", "\r\n")
+        if uses_crlf:
+            if "\r\n" not in target and "\n" in target:
+                cand_target = target.replace("\n", "\r\n")
+                if cand_target in original:
+                    eff_target = cand_target
+            if eff_target in original and "\r\n" not in replacement and "\n" in replacement:
+                eff_replacement = replacement.replace("\n", "\r\n")
 
         occurrences = original.count(eff_target)
         if occurrences == 0:

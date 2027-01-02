@@ -146,3 +146,45 @@ async def test_mcp_read_file_and_search_text_secret_scanning(tmp_path: Path) -> 
             assert len(srch["matches"]) == 1
             assert secret_val not in srch["matches"][0]["text"]
             assert "[REDACTED:GITHUB_TOKEN]" in srch["matches"][0]["text"]
+
+            # 5. Blind search oracle prevention: querying secret prefix must NOT reveal a match
+            blind = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "search_text",
+                        "arguments": {"root_id": "code", "rel_path": "src/secrets.py", "query": "ghp_AbCd"},
+                    },
+                )
+            )
+            assert blind["matches"] == []
+
+
+def test_secret_scanner_strong_password_uri_and_jwt() -> None:
+    strong_pw_line = 'DB_PASSWORD = "Str0ng!@#$%^&*?Pass"'
+    uri_line = "DATABASE_URL = 'postgres://admin:S3cr3t!Pass@db.internal:5432/app'"
+    jwt_line = (
+        "AUTH = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IlRlc3QifQ."
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'"
+    )
+
+    findings = scan_lines_for_secrets([(1, strong_pw_line), (2, uri_line), (3, jwt_line)])
+    rules = {(f.line, f.rule) for f in findings}
+    assert (1, "GENERIC_SECRET_ASSIGNMENT") in rules
+    assert (2, "CONNECTION_URI_SECRET") in rules
+    assert (3, "JWT_TOKEN") in rules
+
+    red_pw, _ = redact_line_secrets(1, strong_pw_line)
+    assert "Str0ng!@#$%^&*?Pass" not in red_pw
+    assert "[REDACTED:GENERIC_SECRET_ASSIGNMENT]" in red_pw
+
+    red_uri, _ = redact_line_secrets(2, uri_line)
+    assert "S3cr3t!Pass" not in red_uri
+    assert "[REDACTED:CONNECTION_URI_SECRET]" in red_uri
+
+    red_jwt, _ = redact_line_secrets(3, jwt_line)
+    assert "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c" not in red_jwt
+    assert "[REDACTED:JWT_TOKEN]" in red_jwt

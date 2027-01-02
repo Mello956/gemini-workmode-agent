@@ -588,3 +588,158 @@ def test_audit_logger_redacts_url_query_and_rotates_multiple_files(tmp_path: Pat
     assert "SECRET_" not in combined
     assert "should_never_appear" not in combined
     assert "REDACTED" in combined
+
+
+@pytest.mark.asyncio
+async def test_edit_file_preserves_crlf_single_to_multiline(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    target_file = ws / "crlf_note.txt"
+    target_file.write_bytes(b"Line1\r\nTOKEN\r\nLine3\r\n")
+
+    pw = "CrlfEditPass#2027"
+    cfg = AppConfig(
+        server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
+        storage=StorageConfig(
+            data_dir=str(tmp_path / "data"),
+            audit_log_path=str(tmp_path / "data" / "audit.jsonl"),
+            auth_db_path=str(tmp_path / "data" / "oauth.db"),
+        ),
+        auth=AuthConfig(password_hash=hash_password(pw, n=1 << 14)),
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
+    )
+    app = create_app(cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.40", 50040))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            token = await _obtain_access_token(client, pw)
+            res = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "edit_file",
+                        "arguments": {
+                            "root_id": "workspace",
+                            "rel_path": "crlf_note.txt",
+                            "target": "TOKEN",
+                            "replacement": "A\nB",
+                        },
+                    },
+                )
+            )
+            assert res["ok"] is True
+            assert target_file.read_bytes() == b"Line1\r\nA\r\nB\r\nLine3\r\n"
+
+
+@pytest.mark.asyncio
+async def test_fetch_web_stateless_extracts_text_and_blocks_ssrf_redirect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import remote_mcp.tools.browser_tools as bt_mod
+    from remote_mcp.config import BrowserToolsConfig
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    def _fake_resolve(url: str, *, allowed_domains=None, max_url_length: int = 1024):
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if host in ("127.0.0.1", "localhost"):
+            raise ValueError("Blocked non-public IP address (127.0.0.1)")
+        if allowed_domains and host not in allowed_domains:
+            raise ValueError(f"Hostname '{host}' is not in configured browser_tools.allowed_domains.")
+        return url, "93.184.216.34"
+
+    monkeypatch.setattr(bt_mod, "resolve_and_validate_public_web_url", _fake_resolve)
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: dict[str, str], body: bytes, reason: str = "OK") -> None:
+            self.status = status
+            self._headers = {k.lower(): v for k, v in headers.items()}
+            self._body = body
+            self.reason = reason
+
+        def getheader(self, name: str, default=None):
+            return self._headers.get(name.lower(), default)
+
+        def read(self, amt: int = -1) -> bytes:
+            return self._body if amt < 0 else self._body[:amt]
+
+    mode = {"scenario": "ok"}
+
+    class _FakeConn:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def putrequest(self, *args, **kwargs) -> None:
+            pass
+
+        def putheader(self, *args, **kwargs) -> None:
+            pass
+
+        def endheaders(self) -> None:
+            pass
+
+        def getresponse(self):
+            if mode["scenario"] == "redirect_ssrf":
+                return _FakeResp(302, {"Location": "http://127.0.0.1:8787/healthz"}, b"", "Found")
+            html_body = (
+                b"<html><head><style>body{color:red}</style><script>alert(1)</script></head>"
+                b"<body><h1>Hello World</h1><p>Clean paragraph.</p></body></html>"
+            )
+            return _FakeResp(200, {"Content-Type": "text/html; charset=utf-8"}, html_body)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(bt_mod, "_PinnedHTTPSConnection", _FakeConn)
+    monkeypatch.setattr(bt_mod, "_PinnedHTTPConnection", _FakeConn)
+
+    pw = "FetchWebPass#2027"
+    cfg = AppConfig(
+        server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
+        storage=StorageConfig(
+            data_dir=str(tmp_path / "data"),
+            audit_log_path=str(tmp_path / "data" / "audit.jsonl"),
+            auth_db_path=str(tmp_path / "data" / "oauth.db"),
+        ),
+        auth=AuthConfig(password_hash=hash_password(pw, n=1 << 14)),
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
+        features=FeatureFlags(enable_tier2_browser=True),
+        browser_tools=BrowserToolsConfig(allowed_domains=["example.com"], use_ego_browser=False),
+    )
+    app = create_app(cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.41", 50041))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            token = await _obtain_access_token(client, pw)
+
+            ok_res = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {"name": "fetch_web", "arguments": {"url": "https://example.com/doc"}},
+                )
+            )
+            assert ok_res["ok"] is True
+            assert ok_res["mode"] == "stateless"
+            assert "Hello World" in ok_res["content"]
+            assert "Clean paragraph." in ok_res["content"]
+            assert "alert(1)" not in ok_res["content"]
+            assert "color:red" not in ok_res["content"]
+
+            mode["scenario"] = "redirect_ssrf"
+            blk_res = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {"name": "fetch_web", "arguments": {"url": "https://example.com/redir"}},
+                )
+            )
+            assert blk_res["error"] == "SSRF_REDIRECT_BLOCKED"

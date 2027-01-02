@@ -17,10 +17,26 @@ import subprocess
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
 from remote_mcp.config import AppConfig
 from remote_mcp.security.audit import AuditLogger
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
+from remote_mcp.security.secret_scanner import redact_line_secrets
+
+READ_ONLY_CMD_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False)
+EXEC_CMD_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=True)
+
+
+def _redact_multiline_text(text: str) -> str:
+    if not text:
+        return text
+    lines = text.splitlines(keepends=True)
+    redacted_parts: list[str] = []
+    for idx, line in enumerate(lines, start=1):
+        clean, _ = redact_line_secrets(idx, line)
+        redacted_parts.append(clean)
+    return "".join(redacted_parts)
 
 SENSITIVE_ENV_FRAGMENTS = (
     "TOKEN",
@@ -123,7 +139,7 @@ def register_safe_command_tools(
 ) -> None:
     """Register Tier 3 preset-only command execution tools (opt-in)."""
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY_CMD_ANNOTATIONS)
     def list_safe_commands() -> str:
         """List all admin-approved command presets configured on the host machine."""
         presets = [
@@ -139,7 +155,7 @@ def register_safe_command_tools(
         audit.record(event_type="tool_call", action="list_safe_commands", status="ok", detail={"count": len(presets)})
         return json.dumps({"presets": presets}, ensure_ascii=False, indent=2)
 
-    @mcp.tool()
+    @mcp.tool(annotations=EXEC_CMD_ANNOTATIONS)
     def run_safe_command(
         preset_name: str,
         root_id: str,
@@ -317,8 +333,8 @@ def register_safe_command_tools(
                 "preset": preset_name,
                 "exit_code": proc.returncode,
                 "truncated": truncated,
-                "stdout": stdout_bytes.decode("utf-8", errors="replace"),
-                "stderr": stderr_bytes.decode("utf-8", errors="replace"),
+                "stdout": _redact_multiline_text(stdout_bytes.decode("utf-8", errors="replace")),
+                "stderr": _redact_multiline_text(stderr_bytes.decode("utf-8", errors="replace")),
             },
             ensure_ascii=False,
         )
