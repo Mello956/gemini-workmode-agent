@@ -188,3 +188,30 @@ def test_parse_tailscale_funnel_url_and_doctor_report(tmp_path: Path) -> None:
     assert "start" in by_name["local_service"]["fix"]
     rendered = format_doctor_report(report)
     assert "修复：" in rendered
+
+
+def test_atomic_write_config_validates_keyring_totp_without_writing_plaintext(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import remote_mcp.config as cfg_mod
+    from remote_mcp.ops import atomic_write_config
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg_path = tmp_path / "data" / "config.json"
+    cfg_path.parent.mkdir(parents=True)
+    monkeypatch.setattr(cfg_mod, "_keyring_get_secret", lambda _acct: "JBSWY3DPEHPK3PXP")
+
+    data = {
+        "server": {"host": "127.0.0.1", "port": 18882, "public_base_url": "http://127.0.0.1:18882"},
+        "auth": {
+            "password_hash": hash_password("TotpAtomicPass#2027", n=1 << 14),
+            "totp_enabled": True,
+            "totp_secret_source": "keyring",
+        },
+        "roots": [{"id": "workspace", "path": str(ws), "mode": "rw"}],
+    }
+    atomic_write_config(cfg_path, data)
+    written = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert "totp_secret" not in written["auth"]
+    assert written["auth"]["totp_enabled"] is True

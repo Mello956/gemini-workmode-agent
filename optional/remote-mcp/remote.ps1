@@ -4,6 +4,8 @@
 .DESCRIPTION
     Pure ASCII source for full Windows PowerShell 5.1 and PowerShell 7+ compatibility.
     Commands:
+      .\remote.ps1 quickstart - 2-question onboarding wizard (auto-fills tunnel URL, TOTP QR, doctor)
+      .\remote.ps1 pair       - Copy MCP URL, open Gemini connectors, auto-lock DCR after binding
       .\remote.ps1 setup      - Interactive or non-interactive initialization wizard (-Profile file|script)
       .\remote.ps1 doctor     - Actionable diagnostics and one-line fix hints (-NoPublic -AsJson)
       .\remote.ps1 root       - Manage whitelisted dirs: root list | root add <path> | root remove <id|path>
@@ -25,7 +27,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("setup", "doctor", "root", "backup", "restore", "start", "stop", "disable", "uninstall", "restart", "lock", "unlock", "revoke", "status", "logs", "autostart", "help")]
+    [ValidateSet("quickstart", "pair", "setup", "doctor", "root", "backup", "restore", "start", "stop", "disable", "uninstall", "restart", "lock", "unlock", "revoke", "status", "logs", "autostart", "help")]
     [string]$Command = "help",
 
     [Parameter(Position = 1)]
@@ -52,8 +54,14 @@ param(
     [switch]$NonInteractive,
     [switch]$Force,
 
-    # doctor options
+    # doctor / quickstart / pair options
     [switch]$NoPublic,
+    [string]$Network = "",
+    [switch]$NoTotp,
+    [int]$Timeout = 180,
+    [switch]$NoOpen,
+    [switch]$NoClipboard,
+    [switch]$NoAutoLock,
 
     # root options
     [ValidateSet("ro", "rw")]
@@ -144,6 +152,8 @@ switch ($Command) {
         Write-Host ""
         Write-Host "Usage: .\remote.ps1 <command> [options]" -ForegroundColor White
         Write-Host ""
+        Write-Host "  quickstart 2-question guided setup (auto tunnel URL, TOTP QR, doctor check)"
+        Write-Host "  pair       Copy MCP URL, open Gemini connectors, auto-lock DCR once bound"
         Write-Host "  setup      Initialize venv, password, profile (file/script), and config.json"
         Write-Host "  doctor     Run actionable self-checks with one-line fix hints"
         Write-Host "  root       Manage whitelisted dirs (list / add <path> / remove <id|path>)"
@@ -161,6 +171,66 @@ switch ($Command) {
         Write-Host "  logs       View recent audit log entries (-BlockedOnly -Tail 30)"
         Write-Host "  autostart  Manage Windows logon autostart (-Status / -Uninstall)"
         exit 0
+    }
+
+    "quickstart" {
+        $py = Get-VenvPython
+        $qsArgs = @("-m", "remote_mcp.cli", "quickstart", "--config", $ConfigPath, "--port", $Port.ToString())
+        if ($PSBoundParameters.ContainsKey("Profile")) { $qsArgs += @("--purpose", $Profile) }
+        if (-not [string]::IsNullOrWhiteSpace($Network)) { $qsArgs += @("--network", $Network) }
+        if (-not [string]::IsNullOrWhiteSpace($WorkspacePath)) { $qsArgs += @("--workspace", $WorkspacePath) }
+        if (-not [string]::IsNullOrWhiteSpace($PublicBaseUrl)) { $qsArgs += @("--public-url", $PublicBaseUrl) }
+        if ($NoTotp) { $qsArgs += "--no-totp" }
+        if ($ConfirmAdvanced) { $qsArgs += "--confirm-advanced" }
+        if ($NonInteractive) { $qsArgs += "--non-interactive" }
+        if ($AsJson) { $qsArgs += "--json" }
+        & $py @qsArgs
+        $qsCode = $LASTEXITCODE
+        if ($qsCode -ne 0 -or $NonInteractive) { exit $qsCode }
+        $ansAuto = Read-Host "Register silent logon autostart and start server now (stays alive after closing window)? [Y/n]"
+        if (-not ($ansAuto -match '^(n|no)$')) {
+            & (Join-Path $ScriptsDir "install-autostart.ps1") -ConfigPath $ConfigPath -TaskName $TaskName
+            try {
+                Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+                Start-Sleep -Seconds 2
+            } catch {
+                & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
+            }
+            & $py -m remote_mcp.cli doctor --config $ConfigPath
+        }
+        exit 0
+    }
+
+    "pair" {
+        $py = Get-VenvPython
+        if (-not (Test-ServerRunning $ConfigPath)) {
+            & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        # Unlock DCR before opening browser if currently locked
+        try {
+            $cfgObj = [System.IO.File]::ReadAllText($ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($cfgObj.auth -and $cfgObj.auth.allow_dynamic_registration -eq $false) {
+                & $py -m remote_mcp.cli lock-registration --unlock --config $ConfigPath | Out-Null
+                & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath
+                & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
+            }
+        } catch {}
+
+        $pairArgs = @("-m", "remote_mcp.cli", "pair", "--config", $ConfigPath, "--timeout", $Timeout.ToString())
+        if ($NoOpen) { $pairArgs += "--no-open" }
+        if ($NoClipboard) { $pairArgs += "--no-clipboard" }
+        if ($NoAutoLock) { $pairArgs += "--no-auto-lock" }
+        if ($AsJson) { $pairArgs += "--json" }
+        & $py @pairArgs
+        $pairCode = $LASTEXITCODE
+
+        if (-not $NoAutoLock -and (Test-ServerRunning $ConfigPath)) {
+            Write-Host "[AUTO-RESTART] Applying updated DCR lock state to running server..." -ForegroundColor Cyan
+            & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath
+            & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
+        }
+        exit $pairCode
     }
 
     "setup" {

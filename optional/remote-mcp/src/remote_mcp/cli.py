@@ -26,6 +26,7 @@ from remote_mcp.config import (
     load_config,
     migrate_config_secrets,
 )
+from remote_mcp.onboarding import run_pair_wizard, run_quickstart_wizard
 from remote_mcp.ops import (
     ADVANCED_CONFIRM_PHRASE,
     apply_profile_to_config,
@@ -322,6 +323,48 @@ def _cmd_apply_profile(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_quickstart(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    module_root = Path(__file__).resolve().parents[2]
+    try:
+        res = run_quickstart_wizard(
+            cfg_path,
+            purpose=args.purpose or None,
+            network=args.network or None,
+            workspace=args.workspace or None,
+            public_url=args.public_url or None,
+            port=args.port,
+            enable_totp=not args.no_totp,
+            confirm_advanced=args.confirm_advanced,
+            non_interactive=args.non_interactive,
+            module_root=module_root,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_pair(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    try:
+        res = run_pair_wizard(
+            cfg_path,
+            timeout_seconds=args.timeout,
+            open_browser=not args.no_open,
+            use_clipboard=not args.no_clipboard,
+            auto_lock=not args.no_auto_lock,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "--migrate-secrets":
@@ -415,6 +458,28 @@ def main(argv: list[str] | None = None) -> int:
     p_prof.add_argument("--python-exe", default=None, help="Python executable path for presets")
     p_prof.add_argument("--confirm-advanced", action="store_true", help="Required for python-advanced (1B)")
     p_prof.set_defaults(func=_cmd_apply_profile)
+
+    p_qs = sub.add_parser("quickstart", help="Two-question Chinese onboarding wizard with tunnel auto-fill & TOTP QR")
+    p_qs.add_argument("--config", default=None, help="Path to config.json")
+    p_qs.add_argument("--purpose", default="", choices=("", "file", "script", "python-advanced"))
+    p_qs.add_argument("--network", default="", choices=("", "tailscale", "cloudflare", "local"))
+    p_qs.add_argument("--workspace", default="")
+    p_qs.add_argument("--public-url", default="")
+    p_qs.add_argument("--port", type=int, default=8787)
+    p_qs.add_argument("--no-totp", action="store_true")
+    p_qs.add_argument("--confirm-advanced", action="store_true")
+    p_qs.add_argument("--non-interactive", action="store_true")
+    p_qs.add_argument("--json", action="store_true")
+    p_qs.set_defaults(func=_cmd_quickstart)
+
+    p_pair = sub.add_parser("pair", help="Open Gemini connectors page, watch oauth.db, and auto-lock DCR on binding")
+    p_pair.add_argument("--config", default=None, help="Path to config.json")
+    p_pair.add_argument("--timeout", type=int, default=180)
+    p_pair.add_argument("--no-open", action="store_true")
+    p_pair.add_argument("--no-clipboard", action="store_true")
+    p_pair.add_argument("--no-auto-lock", action="store_true")
+    p_pair.add_argument("--json", action="store_true")
+    p_pair.set_defaults(func=_cmd_pair)
 
     parsed = parser.parse_args(raw_argv)
     return int(parsed.func(parsed))

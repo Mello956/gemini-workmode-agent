@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -17,7 +18,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from remote_mcp.config import AppConfig, expand_win_path, load_config
+from remote_mcp.config import (
+    AppConfig,
+    expand_win_path,
+    load_config,
+    resolve_totp_secret,
+)
 
 ProfileName = str  # "file" | "script" | "python-advanced"
 ADVANCED_CONFIRM_PHRASE = "ENABLE-1B"
@@ -66,9 +72,19 @@ def backup_config(cfg_path: Path) -> Path:
 
 
 def atomic_write_config(cfg_path: Path, data: dict[str, Any]) -> None:
-    """Validate AppConfig schema before atomically writing UTF-8 (no BOM) config.json."""
-    AppConfig.model_validate(data)
+    """Validate AppConfig schema before atomically writing UTF-8 (no BOM) config.json.
+
+    When auth.totp_enabled is true and totp_secret was migrated out of config.json, resolves
+    the secret into an in-memory copy for validation only (never writes plaintext back to disk).
+    """
     resolved = expand_win_path(str(cfg_path))
+    val_data = copy.deepcopy(data)
+    auth_raw = val_data.get("auth")
+    if isinstance(auth_raw, dict) and auth_raw.get("totp_enabled") and not str(auth_raw.get("totp_secret") or "").strip():
+        secret_val, _ = resolve_totp_secret(auth_raw, config_dir=resolved.parent)
+        if secret_val:
+            auth_raw["totp_secret"] = secret_val
+    AppConfig.model_validate(val_data)
     resolved.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".config-tmp-", dir=str(resolved.parent))
