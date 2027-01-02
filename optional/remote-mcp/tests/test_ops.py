@@ -215,3 +215,36 @@ def test_atomic_write_config_validates_keyring_totp_without_writing_plaintext(
     written = json.loads(cfg_path.read_text(encoding="utf-8"))
     assert "totp_secret" not in written["auth"]
     assert written["auth"]["totp_enabled"] is True
+
+
+def test_cli_outputs_utf8_under_cp1252_console(tmp_path: Path) -> None:
+    import os
+    import subprocess
+    import sys
+
+    cfg_path, ws = _write_minimal_config(tmp_path)
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    env["PYTHONUTF8"] = "0"
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "remote_mcp.cli",
+            "apply-profile",
+            "--config",
+            str(cfg_path),
+            "--profile",
+            "file",
+            "--workspace",
+            str(ws),
+        ],
+        capture_output=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    out_text = proc.stdout.decode("utf-8")
+    assert '"profile": "file"' in out_text
+    assert "仅读写文件" in out_text
