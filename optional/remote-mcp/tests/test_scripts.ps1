@@ -118,6 +118,32 @@ try {
     Assert-True ($null -eq $totpCfgObj.auth.totp_secret -or [string]::IsNullOrWhiteSpace([string]$totpCfgObj.auth.totp_secret)) "plaintext totp_secret is scrubbed from config.json"
     Assert-True (Test-Path -LiteralPath (Join-Path $totpDataDir "totp.secret") -PathType Leaf) "totp.secret fallback file was created"
 
+    Write-Host "`n[7/7] Testing Stage 1 CLI (doctor, root add/remove, backup/restore, -Profile script)..." -ForegroundColor Cyan
+    $extraProj = Join-Path $TempRoot "extra-proj"
+    New-Item -ItemType Directory -Force -Path $extraProj | Out-Null
+    $addOut = (& $RemoteCli root add $extraProj -Mode ro -ConfigPath $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $addOut -match '"id": "extra-proj"') "remote.ps1 root add succeeded"
+    $rmOut = (& $RemoteCli root remove "extra-proj" -ConfigPath $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $rmOut -match '"remaining": 1') "remote.ps1 root remove succeeded"
+
+    $bakOut = (& $RemoteCli backup -ConfigPath $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $bakOut -match '"ok": true') "remote.ps1 backup succeeded"
+    $resOut = (& $RemoteCli restore -ConfigPath $ConfigPath) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $resOut -match '"ok": true') "remote.ps1 restore succeeded"
+
+    $docOut = (& $RemoteCli doctor -ConfigPath $ConfigPath -NoPublic -AsJson) | Out-String
+    Assert-True ($docOut -match '"local_service"') "remote.ps1 doctor emits structured local_service check"
+
+    $scriptDataDir = Join-Path $TempRoot "data-script"
+    $scriptCfgPath = Join-Path $scriptDataDir "config.json"
+    $roScriptsDir = Join-Path $TempRoot "ro-scripts"
+    & $RemoteCli setup -ConfigPath $scriptCfgPath -WorkspacePath $WsDir -ScriptsPath $roScriptsDir -Profile script -Port ($TestPort + 2) -SkipVenvSync -NonInteractive | Out-Null
+    Assert-True ($LASTEXITCODE -eq 0) "setup -Profile script exited 0"
+    Assert-True (Test-Path -LiteralPath (Join-Path $roScriptsDir "sys_status.py") -PathType Leaf) "setup -Profile script copies sys_status.py to read-only scripts dir"
+    $scriptCfgObj = [System.IO.File]::ReadAllText($scriptCfgPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    Assert-True ($scriptCfgObj.features.enable_tier3_safe_cmd -eq $true) "script profile enables tier3_safe_cmd"
+    Assert-True ($scriptCfgObj.safe_commands.dangerously_allow_writable_script_exec -eq $false) "script profile keeps dangerously_allow_writable_script_exec false"
+
     Write-Host "`nALL V2.0 OPS SCRIPT SMOKE TESTS PASSED!" -ForegroundColor Green
     exit 0
 }

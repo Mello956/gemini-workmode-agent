@@ -4,9 +4,15 @@
 .DESCRIPTION
     Pure ASCII source for full Windows PowerShell 5.1 and PowerShell 7+ compatibility.
     Commands:
-      .\remote.ps1 setup      - Interactive or non-interactive initialization wizard
+      .\remote.ps1 setup      - Interactive or non-interactive initialization wizard (-Profile file|script)
+      .\remote.ps1 doctor     - Actionable diagnostics and one-line fix hints (-NoPublic -AsJson)
+      .\remote.ps1 root       - Manage whitelisted dirs: root list | root add <path> | root remove <id|path>
+      .\remote.ps1 backup     - Back up config.json into .backups\
+      .\remote.ps1 restore    - Restore config.json from latest (or -BackupFile) backup
       .\remote.ps1 start      - Start local server silently in background (or -Foreground)
       .\remote.ps1 stop       - 1-second emergency stop (-StopTunnel -RevokeAllTokens)
+      .\remote.ps1 disable    - Stop server, close tunnel, remove autostart, revoke tokens (keeps backup)
+      .\remote.ps1 uninstall  - Disable everything and optionally purge data dir (-PurgeData)
       .\remote.ps1 restart    - Restart local server cleanly
       .\remote.ps1 lock       - Disable public dynamic registration (auto-restarts if running)
       .\remote.ps1 unlock     - Re-enable dynamic registration (auto-restarts if running)
@@ -19,8 +25,14 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("setup", "start", "stop", "restart", "lock", "unlock", "revoke", "status", "logs", "autostart", "help")]
+    [ValidateSet("setup", "doctor", "root", "backup", "restore", "start", "stop", "disable", "uninstall", "restart", "lock", "unlock", "revoke", "status", "logs", "autostart", "help")]
     [string]$Command = "help",
+
+    [Parameter(Position = 1)]
+    [string]$SubCommand = "",
+
+    [Parameter(Position = 2)]
+    [string]$Target = "",
 
     [string]$ConfigPath = "",
 
@@ -28,6 +40,10 @@ param(
     [string]$WorkspacePath = "",
     [string]$PublicBaseUrl = "",
     [int]$Port = 8787,
+    [ValidateSet("file", "script", "python-advanced")]
+    [string]$Profile = "file",
+    [string]$ScriptsPath = "",
+    [switch]$ConfirmAdvanced,
     [switch]$EnableTotp,
     [switch]$EnableBrowser,
     [string[]]$BrowserAllowedDomains = @(),
@@ -36,17 +52,32 @@ param(
     [switch]$NonInteractive,
     [switch]$Force,
 
+    # doctor options
+    [switch]$NoPublic,
+
+    # root options
+    [ValidateSet("ro", "rw")]
+    [string]$Mode = "ro",
+    [string]$RootId = "",
+    [switch]$AllowCodeWrite,
+    [string]$Description = "",
+
+    # backup / restore options
+    [string]$BackupFile = "",
+    [switch]$List,
+
     # start options
     [switch]$Foreground,
     [ValidateSet("debug", "info", "warning", "error")]
     [string]$LogLevel = "info",
 
-    # stop options
+    # stop / uninstall options
     [switch]$StopTunnel,
     [switch]$RevokeAllTokens,
     [ValidateSet("auto", "tailscale", "cloudflare", "none")]
     [string]$TunnelMode = "auto",
     [string]$CloudflareTunnelName = "gemini-remote-mcp",
+    [switch]$PurgeData,
 
     # logs options
     [string]$AuditLogPath = "",
@@ -113,9 +144,15 @@ switch ($Command) {
         Write-Host ""
         Write-Host "Usage: .\remote.ps1 <command> [options]" -ForegroundColor White
         Write-Host ""
-        Write-Host "  setup      Initialize venv, master password, TOTP, and lean config.json"
+        Write-Host "  setup      Initialize venv, password, profile (file/script), and config.json"
+        Write-Host "  doctor     Run actionable self-checks with one-line fix hints"
+        Write-Host "  root       Manage whitelisted dirs (list / add <path> / remove <id|path>)"
+        Write-Host "  backup     Back up config.json into .backups\"
+        Write-Host "  restore    Restore config.json from latest backup (or -BackupFile)"
         Write-Host "  start      Start local MCP server in background (-Foreground for console)"
         Write-Host "  stop       1s emergency stop (-StopTunnel -RevokeAllTokens)"
+        Write-Host "  disable    Stop server, close tunnel, remove autostart, revoke tokens"
+        Write-Host "  uninstall  Disable everything and optionally delete data dir (-PurgeData)"
         Write-Host "  restart    Restart local MCP server"
         Write-Host "  lock       Disable public dynamic OAuth registration (auto-restarts if running)"
         Write-Host "  unlock     Re-enable dynamic OAuth registration (auto-restarts if running)"
@@ -129,11 +166,129 @@ switch ($Command) {
     "setup" {
         $fwd = Copy-BoundParams @(
             "ConfigPath", "WorkspacePath", "PublicBaseUrl", "Port",
+            "Profile", "ScriptsPath", "ConfirmAdvanced",
             "EnableTotp", "EnableBrowser", "BrowserAllowedDomains",
             "EnableTier3SafeCmd", "SkipVenvSync", "NonInteractive", "Force"
         )
         & (Join-Path $ScriptsDir "setup-remote.ps1") @fwd
         exit $LASTEXITCODE
+    }
+
+    "doctor" {
+        $py = Get-VenvPython
+        $docArgs = @("-m", "remote_mcp.cli", "doctor", "--config", $ConfigPath)
+        if ($NoPublic) { $docArgs += "--no-public" }
+        if ($AsJson) { $docArgs += "--json" }
+        & $py @docArgs
+        exit $LASTEXITCODE
+    }
+
+    "root" {
+        $py = Get-VenvPython
+        $action = if ([string]::IsNullOrWhiteSpace($SubCommand)) { "list" } else { $SubCommand.ToLower() }
+        $wasRunning = ($action -in @("add", "remove")) -and (Test-ServerRunning $ConfigPath)
+        switch ($action) {
+            "list" {
+                & $py -m remote_mcp.cli root list --config $ConfigPath
+                exit $LASTEXITCODE
+            }
+            "add" {
+                if ([string]::IsNullOrWhiteSpace($Target)) {
+                    throw "Usage: .\remote.ps1 root add <path> [-Mode ro|rw] [-RootId name] [-AllowCodeWrite]"
+                }
+                $raArgs = @("-m", "remote_mcp.cli", "root", "add", $Target, "--mode", $Mode, "--config", $ConfigPath)
+                if (-not [string]::IsNullOrWhiteSpace($RootId)) { $raArgs += @("--id", $RootId) }
+                if ($AllowCodeWrite) { $raArgs += "--allow-code-write" }
+                if (-not [string]::IsNullOrWhiteSpace($Description)) { $raArgs += @("--description", $Description) }
+                & $py @raArgs
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            "remove" {
+                if ([string]::IsNullOrWhiteSpace($Target)) {
+                    throw "Usage: .\remote.ps1 root remove <root_id|path> [-Force]"
+                }
+                $rrArgs = @("-m", "remote_mcp.cli", "root", "remove", $Target, "--config", $ConfigPath)
+                if ($Force) { $rrArgs += "--force" }
+                & $py @rrArgs
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+            default {
+                throw "Unknown root subcommand '$SubCommand'. Use: list, add, remove."
+            }
+        }
+        if ($wasRunning) {
+            Write-Host "[AUTO-RESTART] Applying updated roots to running server..." -ForegroundColor Cyan
+            & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath
+            & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
+        }
+        exit $LASTEXITCODE
+    }
+
+    "backup" {
+        $py = Get-VenvPython
+        $bakArgs = @("-m", "remote_mcp.cli", "backup", "--config", $ConfigPath)
+        if ($List) { $bakArgs += "--list" }
+        & $py @bakArgs
+        exit $LASTEXITCODE
+    }
+
+    "restore" {
+        $py = Get-VenvPython
+        $wasRunning = Test-ServerRunning $ConfigPath
+        $resArgs = @("-m", "remote_mcp.cli", "restore", "--config", $ConfigPath)
+        if (-not [string]::IsNullOrWhiteSpace($BackupFile)) { $resArgs += @("--backup-file", $BackupFile) }
+        & $py @resArgs
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($wasRunning) {
+            Write-Host "[AUTO-RESTART] Applying restored config to running server..." -ForegroundColor Cyan
+            & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath
+            & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
+        }
+        exit $LASTEXITCODE
+    }
+
+    "disable" {
+        if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+            try {
+                $py = Get-VenvPython
+                & $py -m remote_mcp.cli backup --config $ConfigPath | Out-Null
+            } catch {}
+        }
+        & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath -StopTunnel -RevokeAllTokens -TunnelMode $TunnelMode -CloudflareTunnelName $CloudflareTunnelName
+        try {
+            & (Join-Path $ScriptsDir "install-autostart.ps1") -TaskName $TaskName -Uninstall | Out-Null
+        } catch {}
+        Write-Host "[DISABLED] Remote MCP disabled (stopped, tunnel closed, autostart removed, tokens revoked). Config backup preserved." -ForegroundColor Green
+        exit 0
+    }
+
+    "uninstall" {
+        $dataDir = Split-Path -Parent ([System.IO.Path]::GetFullPath($ConfigPath))
+        $savedBak = ""
+        if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+            try {
+                $py = Get-VenvPython
+                $bakOut = (& $py -m remote_mcp.cli backup --config $ConfigPath) | Out-String
+                $bakObj = $bakOut | ConvertFrom-Json
+                $savedBak = [string]$bakObj.backup
+            } catch {}
+        }
+        & (Join-Path $ScriptsDir "stop-remote.ps1") -ConfigPath $ConfigPath -StopTunnel -RevokeAllTokens -TunnelMode $TunnelMode -CloudflareTunnelName $CloudflareTunnelName
+        try {
+            & (Join-Path $ScriptsDir "install-autostart.ps1") -TaskName $TaskName -Uninstall | Out-Null
+        } catch {}
+        if ($PurgeData -and (Test-Path -LiteralPath $dataDir -PathType Container)) {
+            if (-not [string]::IsNullOrWhiteSpace($savedBak) -and (Test-Path -LiteralPath $savedBak -PathType Leaf)) {
+                $outsideBak = Join-Path (Split-Path -Parent $dataDir) ("gemini-workmode-remote-backup-" + (Get-Date -Format "yyyyMMdd-HHmmss") + ".json")
+                Copy-Item -LiteralPath $savedBak -Destination $outsideBak -Force
+                Write-Host "[BACKUP] Preserved config backup at: $outsideBak" -ForegroundColor Yellow
+            }
+            Remove-Item -LiteralPath $dataDir -Recurse -Force
+            Write-Host "[UNINSTALLED] Removed runtime data directory: $dataDir" -ForegroundColor Green
+        } else {
+            Write-Host "[UNINSTALLED] Service disabled and autostart removed. Runtime files kept at: $dataDir (pass -PurgeData to delete)." -ForegroundColor Green
+        }
+        exit 0
     }
 
     "start" {

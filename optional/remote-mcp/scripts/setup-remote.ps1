@@ -13,6 +13,10 @@ param(
     [string]$WorkspacePath = "",
     [string]$PublicBaseUrl = "",
     [int]$Port = 8787,
+    [ValidateSet("file", "script", "python-advanced")]
+    [string]$Profile = "file",
+    [string]$ScriptsPath = "",
+    [switch]$ConfirmAdvanced,
     [switch]$EnableTotp,
     [switch]$EnableBrowser,
     [string[]]$BrowserAllowedDomains = @(),
@@ -210,6 +214,33 @@ foreach ($rawDom in $BrowserAllowedDomains) {
     }
 }
 
+$hasExplicitProfile = $PSBoundParameters.ContainsKey("Profile")
+if ((-not $hasExplicitProfile) -and (-not $EnableTier3SafeCmd) -and (-not $NonInteractive)) {
+    Write-Host "`n  Select usage purpose:" -ForegroundColor Cyan
+    Write-Host "    1) Files & Docs only (safest default)" -ForegroundColor White
+    Write-Host "    2) Files & Docs + reviewed read-only scripts (creates sibling _AI-Scripts)" -ForegroundColor White
+    $ansProf = Read-Host "  Choose [1/2] (Enter for 1)"
+    if ($ansProf.Trim() -eq "2") {
+        $Profile = "script"
+    } else {
+        $Profile = "file"
+    }
+} elseif ((-not $hasExplicitProfile) -and $EnableTier3SafeCmd) {
+    $Profile = "script"
+}
+
+if ($Profile -eq "python-advanced" -and (-not $ConfirmAdvanced)) {
+    if ($NonInteractive) {
+        throw "Profile 'python-advanced' (1B) requires -ConfirmAdvanced in -NonInteractive mode."
+    }
+    Write-Host "  [HIGH RISK] 'python-advanced' (1B) allows remote execution of writable workspace Python scripts." -ForegroundColor Red
+    $typed = Read-Host "  Type ENABLE-1B to confirm you accept this risk"
+    if ($typed.Trim() -ne "ENABLE-1B") {
+        throw "Confirmation phrase mismatch. Aborting 'python-advanced' setup."
+    }
+    $ConfirmAdvanced = $true
+}
+
 if ($EnableBrowser -and $resolvedBrowserDomains.Count -eq 0) {
     if ($NonInteractive) {
         throw "When -EnableBrowser is set in -NonInteractive mode, pass -BrowserAllowedDomains (e.g. 'example.com,docs.python.org')."
@@ -223,15 +254,6 @@ if ($EnableBrowser -and $resolvedBrowserDomains.Count -eq 0) {
     }
     if ($resolvedBrowserDomains.Count -eq 0) {
         throw "enable_tier2_browser requires at least one valid domain in allowed_domains."
-    }
-}
-
-if ((-not $EnableTier3SafeCmd) -and (-not $NonInteractive)) {
-    Write-Host "  [WARNING] Tier 3 executes local preset commands under your Windows user account." -ForegroundColor Yellow
-    Write-Host "            Only keep strictly read-only presets (e.g. git_status); never add code runners like pytest on rw roots." -ForegroundColor Yellow
-    $ansTier3 = Read-Host "Enable Tier 3 read-only preset commands (default: OFF)? [y/N]"
-    if ($ansTier3 -match '^(y|yes)$') {
-        $EnableTier3SafeCmd = $true
     }
 }
 
@@ -305,7 +327,15 @@ if ($EnableBrowser) {
 
 $jsonText = $cfgObj | ConvertTo-Json -Depth 10
 Write-Utf8NoBom $ConfigPath ($jsonText + "`r`n")
-Write-Host "  -> [OK] Config written to: $ConfigPath" -ForegroundColor Green
+
+$profArgs = @("-m", "remote_mcp.cli", "apply-profile", "--config", $ConfigPath, "--profile", $Profile, "--workspace", $WorkspacePath, "--python-exe", $VenvPython)
+if (-not [string]::IsNullOrWhiteSpace($ScriptsPath)) { $profArgs += @("--scripts-dir", $ScriptsPath) }
+if ($ConfirmAdvanced) { $profArgs += "--confirm-advanced" }
+& $VenvPython @profArgs | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed to apply profile '$Profile' to config.json."
+}
+Write-Host "  -> [OK] Config written to: $ConfigPath (profile=$Profile)" -ForegroundColor Green
 
 if ($EnableTotp) {
     & $VenvPython -m remote_mcp.cli migrate-secrets --config $ConfigPath | Out-Null

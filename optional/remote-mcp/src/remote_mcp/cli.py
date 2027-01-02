@@ -10,6 +10,7 @@ import os
 import shutil
 import sys
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from urllib.parse import quote
 
 import uvicorn
@@ -24,6 +25,19 @@ from remote_mcp.config import (
     hash_password,
     load_config,
     migrate_config_secrets,
+)
+from remote_mcp.ops import (
+    ADVANCED_CONFIRM_PHRASE,
+    apply_profile_to_config,
+    atomic_write_config,
+    backup_config,
+    format_doctor_report,
+    list_config_backups,
+    manage_root_add,
+    manage_root_list,
+    manage_root_remove,
+    restore_config,
+    run_doctor,
 )
 from remote_mcp.security.audit import AuditLogger
 from remote_mcp.server import create_app
@@ -201,6 +215,113 @@ def _cmd_migrate_secrets(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_cli_config_path(raw: str | None) -> Path:
+    return expand_win_path(str(raw or os.environ.get("REMOTE_MCP_CONFIG") or DEFAULT_CONFIG_PATH))
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    report = run_doctor(cfg_path, check_public=not args.no_public)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(format_doctor_report(report))
+    return 0 if report.get("ok") else 1
+
+
+def _cmd_root(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    try:
+        if args.root_action == "list":
+            items = manage_root_list(cfg_path)
+            print(json.dumps({"roots": items}, ensure_ascii=False, indent=2))
+            return 0
+        if args.root_action == "add":
+            res = manage_root_add(
+                cfg_path,
+                args.path,
+                mode=args.mode,
+                root_id=args.id or "",
+                allow_code_write=args.allow_code_write,
+                description=args.description or "",
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        if args.root_action == "remove":
+            res = manage_root_remove(cfg_path, args.target, allow_empty=args.force)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    try:
+        if args.list:
+            backups = [str(p) for p in list_config_backups(cfg_path)]
+            print(json.dumps({"backups": backups}, ensure_ascii=False, indent=2))
+            return 0
+        dest = backup_config(cfg_path)
+        print(json.dumps({"ok": True, "backup": str(dest)}, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    try:
+        bak_path = Path(args.backup_file) if args.backup_file else None
+        res = restore_config(cfg_path, backup_path=bak_path)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_apply_profile(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    try:
+        if not cfg_path.is_file():
+            raise FileNotFoundError(f"Config not found: {cfg_path}")
+        raw_data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        ws_path = expand_win_path(args.workspace)
+        scripts_path = expand_win_path(args.scripts_dir) if args.scripts_dir else None
+        example_sys = Path(__file__).resolve().parents[2] / "examples" / "sys_status.py"
+        updated, notes = apply_profile_to_config(
+            raw_data,
+            profile=args.profile,
+            workspace_path=ws_path,
+            scripts_path=scripts_path,
+            confirm_advanced=args.confirm_advanced,
+            python_exe=args.python_exe or sys.executable,
+            example_sys_status=example_sys if example_sys.is_file() else None,
+        )
+        atomic_write_config(cfg_path, updated)
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "profile": args.profile,
+                    "config": str(cfg_path),
+                    "notes": notes,
+                    "confirm_phrase": ADVANCED_CONFIRM_PHRASE,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "--migrate-secrets":
@@ -248,6 +369,52 @@ def main(argv: list[str] | None = None) -> int:
     p_mig.add_argument("--config", default=None, help="Path to config.json")
     p_mig.add_argument("--no-file-fallback", action="store_true", help="Fail if system keyring is unavailable")
     p_mig.set_defaults(func=_cmd_migrate_secrets)
+
+    p_doc = sub.add_parser("doctor", help="Run actionable diagnostics and next-step hints")
+    p_doc.add_argument("--config", default=None, help="Path to config.json")
+    p_doc.add_argument("--no-public", action="store_true", help="Skip public HTTPS endpoint checks")
+    p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_root = sub.add_parser("root", help="Manage whitelisted root directories (list/add/remove)")
+    root_sub = p_root.add_subparsers(dest="root_action", required=True)
+    p_rl = root_sub.add_parser("list", help="List configured roots")
+    p_rl.add_argument("--config", default=None, help="Path to config.json")
+    p_rl.set_defaults(func=_cmd_root)
+
+    p_ra = root_sub.add_parser("add", help="Add a whitelisted root directory")
+    p_ra.add_argument("path", help="Directory path to authorize")
+    p_ra.add_argument("--mode", default="ro", choices=("ro", "rw"))
+    p_ra.add_argument("--id", default="", help="Optional custom root id")
+    p_ra.add_argument("--allow-code-write", action="store_true")
+    p_ra.add_argument("--description", default="")
+    p_ra.add_argument("--config", default=None, help="Path to config.json")
+    p_ra.set_defaults(func=_cmd_root)
+
+    p_rr = root_sub.add_parser("remove", help="Remove a whitelisted root by id or path")
+    p_rr.add_argument("target", help="Root id or directory path")
+    p_rr.add_argument("--force", action="store_true", help="Allow removing the last root")
+    p_rr.add_argument("--config", default=None, help="Path to config.json")
+    p_rr.set_defaults(func=_cmd_root)
+
+    p_bak = sub.add_parser("backup", help="Backup config.json into .backups/")
+    p_bak.add_argument("--config", default=None, help="Path to config.json")
+    p_bak.add_argument("--list", action="store_true", help="List existing backups")
+    p_bak.set_defaults(func=_cmd_backup)
+
+    p_res = sub.add_parser("restore", help="Restore config.json from latest (or given) backup")
+    p_res.add_argument("--config", default=None, help="Path to config.json")
+    p_res.add_argument("--backup-file", default=None, help="Specific backup config.json path")
+    p_res.set_defaults(func=_cmd_restore)
+
+    p_prof = sub.add_parser("apply-profile", help="Apply purpose profile (file / script / python-advanced) to config.json")
+    p_prof.add_argument("--config", default=None, help="Path to config.json")
+    p_prof.add_argument("--profile", required=True, choices=("file", "script", "python-advanced"))
+    p_prof.add_argument("--workspace", required=True, help="Workspace root directory")
+    p_prof.add_argument("--scripts-dir", default=None, help="Optional read-only scripts dir for 'script' profile")
+    p_prof.add_argument("--python-exe", default=None, help="Python executable path for presets")
+    p_prof.add_argument("--confirm-advanced", action="store_true", help="Required for python-advanced (1B)")
+    p_prof.set_defaults(func=_cmd_apply_profile)
 
     parsed = parser.parse_args(raw_argv)
     return int(parsed.func(parsed))
