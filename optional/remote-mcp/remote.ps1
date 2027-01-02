@@ -6,6 +6,7 @@
     Commands:
       .\remote.ps1 quickstart - 2-question onboarding wizard (auto-fills tunnel URL, TOTP QR, doctor)
       .\remote.ps1 pair       - Copy MCP URL, open Gemini connectors, auto-lock DCR after binding
+      .\remote.ps1 ui         - Open on-demand loopback-only status dashboard (127.0.0.1:8788)
       .\remote.ps1 setup      - Interactive or non-interactive initialization wizard (-Profile file|script)
       .\remote.ps1 doctor     - Actionable diagnostics and one-line fix hints (-NoPublic -AsJson)
       .\remote.ps1 root       - Manage whitelisted dirs: root list | root add <path> | root remove <id|path>
@@ -27,7 +28,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("quickstart", "pair", "setup", "doctor", "root", "backup", "restore", "start", "stop", "disable", "uninstall", "restart", "lock", "unlock", "revoke", "status", "logs", "autostart", "help")]
+    [ValidateSet("quickstart", "pair", "ui", "setup", "doctor", "root", "backup", "restore", "start", "stop", "disable", "uninstall", "restart", "lock", "unlock", "revoke", "status", "logs", "autostart", "help")]
     [string]$Command = "help",
 
     [Parameter(Position = 1)]
@@ -154,6 +155,7 @@ switch ($Command) {
         Write-Host ""
         Write-Host "  quickstart 2-question guided setup (auto tunnel URL, TOTP QR, doctor check)"
         Write-Host "  pair       Copy MCP URL, open Gemini connectors, auto-lock DCR once bound"
+        Write-Host "  ui         Open on-demand loopback-only local dashboard (127.0.0.1:8788)"
         Write-Host "  setup      Initialize venv, password, profile (file/script), and config.json"
         Write-Host "  doctor     Run actionable self-checks with one-line fix hints"
         Write-Host "  root       Manage whitelisted dirs (list / add <path> / remove <id|path>)"
@@ -231,6 +233,15 @@ switch ($Command) {
             & (Join-Path $ScriptsDir "start-remote.ps1") -ConfigPath $ConfigPath
         }
         exit $pairCode
+    }
+
+    "ui" {
+        $py = Get-VenvPython
+        $uiPort = if ($PSBoundParameters.ContainsKey("Port")) { $Port } else { 8788 }
+        $uiArgs = @("-m", "remote_mcp.cli", "ui", "--config", $ConfigPath, "--port", $uiPort.ToString())
+        if ($NoOpen) { $uiArgs += "--no-open" }
+        & $py @uiArgs
+        exit $LASTEXITCODE
     }
 
     "setup" {

@@ -135,8 +135,8 @@ def _render_login_html(
 </head>
 <body>
   <main class="card">
-    <h1>远程电脑 MCP 授权确认</h1>
-    <p class="sub">仅批准你本人刚刚在 Gemini 连接器设置页中主动发起的绑定请求。</p>
+    <h1>家里电脑 MCP 服务授权确认</h1>
+    <p class="sub"><strong>说明：这是你家里电脑上的本地 MCP 服务授权页，不是 Google 登录页。</strong>请仅批准你本人刚刚在 Gemini 连接器设置页中主动发起的绑定请求。</p>
     <div class="warn">安全核对：请确认下方完整回调地址与 Client ID 属于你自己的连接器；如果不是你本人刚刚点开的，请立即点击“拒绝”。</div>
     <section class="meta">
       <div><span>客户端名称：</span>{client_name}</div>

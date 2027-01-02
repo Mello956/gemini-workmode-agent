@@ -44,91 +44,61 @@ flowchart LR
 
 ---
 
-## 3 分钟快速上手（Windows，单入口 `remote.ps1`）
+## 3 分钟快速上手（推荐路径：Windows）
 
-### 第 1 步：初始化环境与本机主密码
+> 第一次使用不需要理解 OAuth / RFC / JSON 配置：只需记住**“只把要开放的文件夹授权出去”**，剩下的交给 `quickstart`、`pair` 和 `doctor`。
+
+### 第 1 步：一键启动引导向导（只问 2 个问题）
 
 在 `optional/remote-mcp` 目录下运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\remote.ps1 setup
+powershell -ExecutionPolicy Bypass -File .\remote.ps1 quickstart
 ```
 
-向导会帮你完成：
-1. 用 `uv sync` 创建独立 `.venv` 虚拟环境；
-2. 填写白名单工作区（默认 `D:\_AI-Workspace`）与你的公网 HTTPS 域名；
-3. 无回显设置本机主密码（只存 `scrypt` 哈希），可选生成 6 位 TOTP 动态验证码；
-4. 在 `%LOCALAPPDATA%\gemini-workmode-remote\config.json` 生成极简配置（所有底层限流/TTL 安全默认值由代码自动托管）并校验。
+向导只问你 **2 个问题**：
+1. **用途**：`1) 仅读写文件 / 处理文档（默认最安全）` 或 `2) 读写文件 + 运行我审核过的脚本（自动建平级 _AI-Scripts 只读目录）`；
+2. **网络**：`1) 没有域名，使用 Tailscale Funnel（默认，免费永久 HTTPS 域名）` 或 `2) 已有自己的 Cloudflare 域名`。
+
+向导会自动完成：
+- 检测 `tailscale` / `cloudflared`（缺失时给出精确 `winget install` 命令与 [Tailscale DNS 控制台](https://login.tailscale.com/admin/dns) 直达链接）；
+- 回车自动生成 **20 位高强度本机主密码**（并提示强度，建议保存到 Bitwarden / 1Password 等密码管理器）；
+- 直接在终端打印可扫的 **TOTP 动态验证码二维码**（基于零依赖 `segno`），并自动将密钥迁入系统凭据库（不在 `config.json` 留明文）；
+- 按 **`本地配置 → 开启隧道 → 自动解析回填公网地址 → doctor 自检`** 顺序闭环，并引导注册开机静默自启计划任务（关窗口不掉线）。
+
+> **Tailscale 控制台只需打开 2 个开关**：登录 [https://login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns)，确认开启 **MagicDNS** 与 **HTTPS Certificates**（并在 Access Controls 中允许 Funnel）。
 
 ---
 
-### 第 2 步：启动本地 MCP 服务
+### 第 2 步：一键绑定 Gemini 连接器（自动锁门）
 
 ```powershell
-# 后台静默启动（推荐，不弹黑框）
-powershell -ExecutionPolicy Bypass -File .\remote.ps1 start
-
-# 或前台运行方便调试看实时日志
-powershell -ExecutionPolicy Bypass -File .\remote.ps1 start -Foreground
+powershell -ExecutionPolicy Bypass -File .\remote.ps1 pair
 ```
 
-验证本机存活（应返回 `{"status":"ok"}`）：
+它会自动帮你完成：
+1. 确保本地服务已运行，并临时开放动态注册；
+2. 把你的 `https://<公网域名>/mcp` **复制进剪贴板**；
+3. 自动打开 [https://gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors)；
+4. 你点击 **`+ Custom`** 粘贴地址，在弹出的**家里电脑 MCP 授权页（不是 Google 登录页）**输入本机主密码与 6 位验证码；
+5. 检测到新令牌签发后，**自动执行 `lock` 关闭 `/register` 并重启生效**。
+
+> **手机端免重复配置**：绑定成功后，同一 Google 账号下的**手机 Gemini App 会自动同步**，无需在手机上扫码重复配连接器！
+
+> 推荐顺手在 Gemini 里建一个 `@fake-antigravity` 自定义指令，粘贴 [prompts/remote-launch-prompt.zh.txt](./prompts/remote-launch-prompt.zh.txt) 中的一句话：
+> ```text
+> 先调用远程工作区连接器的 bootstrap_workspace，再严格按返回的 GEMINI.md 总控规范按需加载 skills/ 并调用所需工具直接完成我的任务。
+> ```
+
+---
+
+### 第 3 步：随时自检（出问题先跑这条）
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:8787/healthz
+powershell -ExecutionPolicy Bypass -File .\remote.ps1 doctor
 ```
 
----
-
-### 第 3 步：开启公网 HTTPS 隧道（二选一）
-
-> 本地服务仅监听 `127.0.0.1:8787`，必须通过加密 HTTPS 隧道暴露给 Google 云端。
-
-#### 路线 A：Tailscale Funnel（免费、免买域名，最省心）
-
-1. 安装并登录 [Tailscale](https://tailscale.com/)，在 Tailscale 控制台开启 **MagicDNS** 与 **HTTPS Certificates / Funnel**；
-2. 执行一条命令把本机 `8787` 映射到永久 HTTPS 域名：
-   ```powershell
-   tailscale funnel --bg 8787
-   ```
-3. 运行 `tailscale funnel status` 记下你的公网地址（例如 `https://my-pc.tail1234.ts.net`），确认已在 `config.json` 的 `server.public_base_url` 中填好该地址并重启服务。
-
-#### 路线 B：Cloudflare Named Tunnel（适合已有自己域名）
-
-1. 安装 `cloudflared` 并登录：`cloudflared tunnel login`；
-2. 创建固定隧道并绑定子域名：
-   ```powershell
-   cloudflared tunnel create gemini-remote-mcp
-   cloudflared tunnel route dns gemini-remote-mcp mcp.yourdomain.com
-   ```
-3. 在 `~/.cloudflared/config.yml` 中配置转发：
-   ```yaml
-   tunnel: <你的-tunnel-uuid>
-   credentials-file: C:\Users\<你>\.cloudflared\<你的-tunnel-uuid>.json
-   ingress:
-     - hostname: mcp.yourdomain.com
-       service: http://127.0.0.1:8787
-     - service: http_status:404
-   ```
-4. 启动隧道：`cloudflared tunnel run gemini-remote-mcp`。
-
----
-
-### 第 4 步：在 Gemini 网页端绑定连接器（同步至手机 App）
-
-1. 浏览器打开 `https://gemini.google.com/customize/connectors`；
-2. 点击 **`+ Custom`**，填入你的远程 MCP 地址：
-   ```text
-   https://<你的公网域名>/mcp
-   ```
-3. 选择 OAuth 认证方式并点击连接，浏览器会跳转到你家里电脑提供的授权页 `/login`；
-4. 输入你在第 1 步设置的**本机主密码**（若开了 TOTP 再填 6 位验证码），点击**批准授权**；
-5. **配置一句话版 `@fake-antigravity`（可选但强烈推荐，永久免选文件夹、免打长提示词）**：
-   - 在 Gemini 中新建自定义技能 `@fake-antigravity`，一次性粘贴 [prompts/remote-launch-prompt.zh.txt](./prompts/remote-launch-prompt.zh.txt) 中的一句话：
-     ```text
-     先调用远程工作区连接器的 bootstrap_workspace，再严格按返回的 GEMINI.md 总控规范按需加载 skills/ 并调用所需工具直接完成我的任务。
-     ```
-6. 绑定完成后会自动同步到同一 Google 账号下的**手机 Gemini App**——以后只需发一句 `@fake-antigravity 帮我整理一下收件箱里的报价单`，Gemini 会自动调用 `bootstrap_workspace` 并按需加载 `skills/` 和所需工具完成闭环。
+它会逐项检查配置、密码、TOTP、DCR 锁定、本地端口与 `/healthz`、Tailscale 域名一致性、公网可达性、`/mcp` 401 与 `/register` 404，并直接给出中文“修复：...”建议。
 
 ---
 
@@ -136,33 +106,51 @@ Invoke-RestMethod http://127.0.0.1:8787/healthz
 
 | 场景 | 命令 |
 | :--- | :--- |
-| **绑定完成后关闭公网动态注册（自动热重启生效）** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 lock` |
-| **重新打开动态注册（换设备重绑时用）** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 unlock` |
-| **查看服务存活状态与配置摘要** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 status` |
-| **查看最近 30 条远程操作审计日志** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 logs` |
-| **只看被拦截的安全事件** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 logs -BlockedOnly` |
-| **紧急吊销全部已授权设备令牌** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 revoke` |
-| **1 秒物理急停**（停服务 + 吊销令牌 + 关隧道） | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 stop -StopTunnel -RevokeAllTokens` |
-| **开机登录静默自启 / 卸载自启** | `powershell -ExecutionPolicy Bypass -File .\remote.ps1 autostart`（卸载加 `-Uninstall`） |
-
-> 原 `scripts\*.ps1` 子脚本仍完整保留向后兼容，`remote.ps1` 是对它们的统一轻量封装。
+| **首次 2 问快速上手** | `.\remote.ps1 quickstart` |
+| **绑定连接器（自动复制/开网页/绑完自动 lock）** | `.\remote.ps1 pair` |
+| **全链路自检 + 一行修复提示** | `.\remote.ps1 doctor`（仅查本机加 `-NoPublic`） |
+| **打开按需本地控制台**（仅 `127.0.0.1:8788`，关窗口即退） | `.\remote.ps1 ui` |
+| **命令行增删白名单目录** | `.\remote.ps1 root list` / `root add D:\Projects\app -Mode ro` / `root remove app` |
+| **备份 / 恢复配置** | `.\remote.ps1 backup` / `.\remote.ps1 restore` |
+| **查看服务存活状态与配置摘要** | `.\remote.ps1 status` |
+| **查看审计日志 / 仅看安全拦截** | `.\remote.ps1 logs` / `.\remote.ps1 logs -BlockedOnly` |
+| **手动开关动态注册 / 吊销令牌** | `.\remote.ps1 lock` / `unlock` / `revoke` |
+| **1 秒物理急停**（停服务 + 吊销令牌 + 关隧道） | `.\remote.ps1 stop -StopTunnel -RevokeAllTokens` |
+| **一键停用 / 卸载（自动保留配置备份）** | `.\remote.ps1 disable` / `.\remote.ps1 uninstall` |
+| **开机登录静默自启 / 卸载自启** | `.\remote.ps1 autostart`（卸载加 `-Uninstall`） |
 
 ---
 
-## 扩展白名单目录或开启 Tier 3 预设命令
+## 进阶配置与手动路线（高级用户 / 安全模型）
 
-编辑 `%LOCALAPPDATA%\gemini-workmode-remote\config.json`（修改后重跑 `stop-remote.ps1` 和 `start-remote.ps1` 生效）：
+> 如不想用 `quickstart`，仍可通过 `.\remote.ps1 setup -Profile file|script` 完成配置；`python-advanced`（1B）属于高危模式，仅在显式输入 `ENABLE-1B` 或传 `-ConfirmAdvanced` 时启用（详见 [docs/POWER_MODE_GUIDE.md](./docs/POWER_MODE_GUIDE.md)）。
 
-- **新增只读项目目录**：在 `roots` 数组增加一项，设置 `"mode": "ro"`；
-- **开启 Tier 3 白名单命令**：将 `features.enable_tier3_safe_cmd` 设为 `true`，并在 `safe_commands.presets` 中仅保留你信任的固定 `argv` 命令。
+### Cloudflare Named Tunnel（适合已有自己域名）
+1. 安装 `cloudflared` 并登录：`cloudflared tunnel login`；
+2. 创建固定隧道并绑定子域名：
+   ```powershell
+   cloudflared tunnel create gemini-remote-mcp
+   cloudflared tunnel route dns gemini-remote-mcp mcp.yourdomain.com
+   ```
+3. 在 `~/.cloudflared/config.yml` 配置转发至 `http://127.0.0.1:8787`，然后运行 `cloudflared tunnel run gemini-remote-mcp`；
+4. 运行 `.\remote.ps1 doctor` 确认公网 `/healthz`、`/mcp` 401、`/register` 404 全绿。
+
+### 扩展白名单目录或切换权限
+- **推荐直接用命令行**（自动备份、校验并热重启）：
+  - `.\remote.ps1 root add D:\Projects\myapp -Mode ro`
+  - `.\remote.ps1 root remove myapp`
+- 如需手动编辑 `%LOCALAPPDATA%\gemini-workmode-remote\config.json`，改完运行 `.\remote.ps1 restart` 生效。
 
 ---
 
 ## 运行自动化测试
 
 ```powershell
-# Python 安全、备份、OAuth 2.1 与 MCP 端到端测试（122 项）
+# Python 安全、备份、OAuth 2.1、向导与 MCP 端到端测试（235 项）
 .\.venv\Scripts\python.exe -m pytest -v
+
+# 静态代码检查
+.\.venv\Scripts\ruff.exe check src tests
 
 # Windows 运维脚本与 1 秒急停实测
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test_scripts.ps1

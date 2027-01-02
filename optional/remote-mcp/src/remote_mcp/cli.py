@@ -26,6 +26,7 @@ from remote_mcp.config import (
     load_config,
     migrate_config_secrets,
 )
+from remote_mcp.local_ui import run_local_ui
 from remote_mcp.onboarding import run_pair_wizard, run_quickstart_wizard
 from remote_mcp.ops import (
     ADVANCED_CONFIRM_PHRASE,
@@ -365,6 +366,15 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_ui(args: argparse.Namespace) -> int:
+    cfg_path = _resolve_cli_config_path(args.config)
+    try:
+        return run_local_ui(cfg_path, port=args.port, open_browser=not args.no_open)
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "--migrate-secrets":
@@ -480,6 +490,12 @@ def main(argv: list[str] | None = None) -> int:
     p_pair.add_argument("--no-auto-lock", action="store_true")
     p_pair.add_argument("--json", action="store_true")
     p_pair.set_defaults(func=_cmd_pair)
+
+    p_ui = sub.add_parser("ui", help="Open on-demand loopback-only local status dashboard (127.0.0.1)")
+    p_ui.add_argument("--config", default=None, help="Path to config.json")
+    p_ui.add_argument("--port", type=int, default=8788)
+    p_ui.add_argument("--no-open", action="store_true")
+    p_ui.set_defaults(func=_cmd_ui)
 
     parsed = parser.parse_args(raw_argv)
     return int(parsed.func(parsed))
