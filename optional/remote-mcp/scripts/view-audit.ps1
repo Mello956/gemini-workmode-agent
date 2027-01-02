@@ -23,21 +23,39 @@ if (-not (Test-Path -LiteralPath $AuditLogPath -PathType Leaf)) {
     exit 0
 }
 
-$lines = Get-Content -LiteralPath $AuditLogPath -Encoding UTF8 -Tail ($Tail * 4)
 $items = New-Object System.Collections.Generic.List[object]
 
-foreach ($line in $lines) {
-    if ([string]::IsNullOrWhiteSpace($line)) { continue }
-    try {
-        $obj = $line | ConvertFrom-Json
-        if ($BlockedOnly) {
-            if ($obj.status -ne "denied" -and $obj.event_type -ne "security_block") {
+if ($BlockedOnly) {
+    $scanPaths = @()
+    $rotated = "$AuditLogPath.1"
+    if (Test-Path -LiteralPath $rotated -PathType Leaf) {
+        $scanPaths += $rotated
+    }
+    $scanPaths += $AuditLogPath
+
+    foreach ($p in $scanPaths) {
+        foreach ($line in [System.IO.File]::ReadLines($p, [System.Text.Encoding]::UTF8)) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            try {
+                $obj = $line | ConvertFrom-Json
+                if ($obj.status -eq "denied" -or $obj.event_type -eq "security_block") {
+                    $items.Add($obj)
+                }
+            } catch {
                 continue
             }
         }
-        $items.Add($obj)
-    } catch {
-        continue
+    }
+} else {
+    $lines = Get-Content -LiteralPath $AuditLogPath -Encoding UTF8 -Tail ($Tail * 4)
+    foreach ($line in $lines) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try {
+            $obj = $line | ConvertFrom-Json
+            $items.Add($obj)
+        } catch {
+            continue
+        }
     }
 }
 

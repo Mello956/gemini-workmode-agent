@@ -6,6 +6,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from test_mcp_tools import (
+    PUBLIC_BASE,
+    _extract_tool_json,
+    _mcp_call,
+    _obtain_access_token,
+)
 
 from remote_mcp.config import (
     AppConfig,
@@ -23,7 +29,6 @@ from remote_mcp.security.secret_scanner import (
     scan_lines_for_secrets,
 )
 from remote_mcp.server import create_app
-from test_mcp_tools import PUBLIC_BASE, _extract_tool_json, _mcp_call, _obtain_access_token
 
 
 def test_secret_scanner_detects_rules_and_respects_inline_ignore() -> None:

@@ -12,6 +12,7 @@ param(
     [string]$ConfigPath = "",
     [switch]$StopTunnel,
     [switch]$RevokeAllTokens,
+    [switch]$AllInstances,
     [ValidateSet("auto", "tailscale", "cloudflare", "none")]
     [string]$TunnelMode = "auto",
     [string]$CloudflareTunnelName = "gemini-remote-mcp"
@@ -53,10 +54,19 @@ if (Test-Path -LiteralPath $PidFile -PathType Leaf) {
     Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
 }
 
-# 2. Fallback: find any stray python process running remote_mcp.cli serve
+# 2. Fallback: find matching python process running remote_mcp.cli serve (scoped by ConfigPath unless -AllInstances)
+$fullConfigPath = [System.IO.Path]::GetFullPath($ConfigPath)
 try {
     $strays = Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -match 'remote_mcp\.cli\s+serve' }
+        Where-Object {
+            if (-not $_.CommandLine -or $_.CommandLine -notmatch 'remote_mcp\.cli\s+serve') {
+                return $false
+            }
+            if ($AllInstances) {
+                return $true
+            }
+            return ($_.CommandLine.IndexOf($fullConfigPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        }
     foreach ($s in $strays) {
         Stop-Process -Id $s.ProcessId -Force -ErrorAction SilentlyContinue
         Write-Host "[OK] Stopped stray Remote MCP process (PID=$($s.ProcessId))." -ForegroundColor Green

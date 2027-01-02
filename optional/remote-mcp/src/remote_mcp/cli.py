@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import logging
 import os
 import shutil
 import sys
+from logging.handlers import RotatingFileHandler
 from urllib.parse import quote
 
 import uvicorn
@@ -27,6 +29,35 @@ from remote_mcp.security.audit import AuditLogger
 from remote_mcp.server import create_app
 
 
+class _HealthzAccessFilter(logging.Filter):
+    """Suppress noisy periodic GET /healthz access log lines."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        return "GET /healthz" not in msg
+
+
+def _configure_server_logging(log_file: str | None) -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _HealthzAccessFilter) for f in access_logger.filters):
+        access_logger.addFilter(_HealthzAccessFilter())
+    if log_file:
+        target = expand_win_path(log_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            str(target),
+            maxBytes=10 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+            logging.getLogger(name).addHandler(handler)
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     if not config.auth.password_hash:
@@ -44,6 +75,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         )
         return 2
 
+    _configure_server_logging(getattr(args, "log_file", None))
     app = create_app(config)
     use_proxy_headers = config.server.trusted_proxy_mode == "xff"
     uvicorn.run(
@@ -184,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
     p_serve = sub.add_parser("serve", help="Start the local Streamable HTTP MCP server")
     p_serve.add_argument("--config", default=None, help="Path to config.json")
     p_serve.add_argument("--log-level", default="info", choices=("debug", "info", "warning", "error"))
+    p_serve.add_argument("--log-file", default=None, help="Optional path for rotating server log file (10MB x 3)")
     p_serve.add_argument("--allow-non-loopback", action="store_true", help="Allow binding non-loopback address")
     p_serve.set_defaults(func=_cmd_serve)
 

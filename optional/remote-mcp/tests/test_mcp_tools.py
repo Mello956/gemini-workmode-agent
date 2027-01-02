@@ -367,6 +367,7 @@ async def test_tier3_git_presets_block_fake_bare_repo_escape_and_old_git(
     """T1: Fake bare repository written via write_file must never execute fsmonitor/ext-diff, while real repos work."""
     import shutil
     import subprocess
+
     import remote_mcp.tools.safe_cmd as safe_cmd_mod
 
     if not shutil.which("git"):
@@ -743,3 +744,92 @@ async def test_fetch_web_stateless_extracts_text_and_blocks_ssrf_redirect(
                 )
             )
             assert blk_res["error"] == "SSRF_REDIRECT_BLOCKED"
+
+
+@pytest.mark.asyncio
+async def test_convert_doc_pdf_to_text_sandbox_backup_and_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess as sp_mod
+
+    import remote_mcp.tools.doc_tools as dt_mod
+
+    ws = tmp_path / "ws"
+    (ws / "workspace" / "inbox").mkdir(parents=True)
+    (ws / "workspace" / "outbox").mkdir(parents=True)
+    (ws / "workspace" / "inbox" / "sample.pdf").write_bytes(b"%PDF-1.4\n%fake\n")
+    existing_out = ws / "workspace" / "outbox" / "report.txt"
+    existing_out.write_text("OLD_REPORT_CONTENT\n", encoding="utf-8")
+
+    fake_tok = "ghp_1234567890abcdefghijklmnopQRSTUV"
+    monkeypatch.setattr(dt_mod.shutil, "which", lambda name: "C:/fake/pdftotext.exe" if name == "pdftotext" else None)
+
+    def _fake_run(argv, **kwargs):
+        out_file = Path(argv[-1])
+        out_file.write_text(f"Extracted header\nTOKEN={fake_tok}\n", encoding="utf-8")
+        return sp_mod.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(dt_mod.subprocess, "run", _fake_run)
+
+    pw = "ConvertDocPass#2027"
+    cfg = AppConfig(
+        server=ServerConfig(public_base_url=PUBLIC_BASE, allowed_hosts=["pc-e2e.tailnet.ts.net"]),
+        storage=StorageConfig(
+            data_dir=str(tmp_path / "data"),
+            audit_log_path=str(tmp_path / "data" / "audit.jsonl"),
+            auth_db_path=str(tmp_path / "data" / "oauth.db"),
+        ),
+        auth=AuthConfig(password_hash=hash_password(pw, n=1 << 14)),
+        roots=[RootConfig(id="workspace", path=str(ws), mode="rw")],
+    )
+    app = create_app(cfg)
+
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=("198.51.100.42", 50042))
+        async with httpx.AsyncClient(transport=transport, base_url=PUBLIC_BASE, follow_redirects=False) as client:
+            token = await _obtain_access_token(client, pw)
+
+            # 1. Path traversal in output_filename is rejected
+            trav = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "convert_doc",
+                        "arguments": {
+                            "action": "pdf_to_text",
+                            "input_root_id": "workspace",
+                            "input_rel_path": "workspace/inbox/sample.pdf",
+                            "output_filename": "../evil.txt",
+                        },
+                    },
+                )
+            )
+            assert trav["error"] == "INVALID_OUTPUT_NAME"
+
+            # 2. Valid overwrite creates backup, tags untrusted, and redacts secret in preview
+            ok = _extract_tool_json(
+                await _mcp_call(
+                    client,
+                    token,
+                    "tools/call",
+                    {
+                        "name": "convert_doc",
+                        "arguments": {
+                            "action": "pdf_to_text",
+                            "input_root_id": "workspace",
+                            "input_rel_path": "workspace/inbox/sample.pdf",
+                            "output_filename": "report.txt",
+                        },
+                    },
+                )
+            )
+            assert ok["ok"] is True
+            assert ok["output_path"] == "workspace/outbox/report.txt"
+            assert ok["untrusted_external_data"] is True
+            assert ok["backup_path"] and ".backups/" in ok["backup_path"]
+            assert fake_tok not in ok["preview"]
+            assert "[REDACTED:GITHUB_TOKEN]" in ok["preview"]
+            backup_abs = ws.joinpath(*ok["backup_path"].split("/"))
+            assert backup_abs.read_text(encoding="utf-8") == "OLD_REPORT_CONTENT\n"

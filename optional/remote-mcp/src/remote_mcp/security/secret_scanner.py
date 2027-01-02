@@ -170,17 +170,17 @@ def redact_line_secrets(line_no: int, text: str) -> tuple[str, list[SecretFindin
     out = text
     findings: list[SecretFinding] = []
     for rule in SECRET_RULES:
-        def _repl(match: re.Match[str]) -> str:
-            val = match.group(rule.group)
-            if rule.rule_id == "GENERIC_SECRET_ASSIGNMENT" and _looks_like_placeholder(val):
+        def _repl(match: re.Match[str], _rule: SecretRule = rule) -> str:
+            val = match.group(_rule.group)
+            if _rule.rule_id == "GENERIC_SECRET_ASSIGNMENT" and _looks_like_placeholder(val):
                 return match.group(0)
-            findings.append(SecretFinding(line=line_no, rule=rule.rule_id, description=rule.description))
-            tag = f"[REDACTED:{rule.rule_id}]"
-            if rule.group == 0:
+            findings.append(SecretFinding(line=line_no, rule=_rule.rule_id, description=_rule.description))
+            tag = f"[REDACTED:{_rule.rule_id}]"
+            if _rule.group == 0:
                 return tag
             full = match.group(0)
-            start = match.start(rule.group) - match.start(0)
-            end = match.end(rule.group) - match.start(0)
+            start = match.start(_rule.group) - match.start(0)
+            end = match.end(_rule.group) - match.start(0)
             return full[:start] + tag + full[end:]
 
         out = rule.pattern.sub(_repl, out)
@@ -197,20 +197,20 @@ def mask_line_secrets_for_search(line_no: int, text: str) -> tuple[str, str, boo
     had_findings = False
 
     for rule in SECRET_RULES:
-        def _make_repl(is_null: bool):
+        def _make_repl(is_null: bool, _rule: SecretRule = rule):
             def _repl(match: re.Match[str]) -> str:
                 nonlocal had_findings
-                val = match.group(rule.group)
-                if rule.rule_id == "GENERIC_SECRET_ASSIGNMENT" and _looks_like_placeholder(val):
+                val = match.group(_rule.group)
+                if _rule.rule_id == "GENERIC_SECRET_ASSIGNMENT" and _looks_like_placeholder(val):
                     return match.group(0)
                 if not is_null:
                     had_findings = True
-                token = "\x00" if is_null else f"[REDACTED:{rule.rule_id}]"
-                if rule.group == 0:
+                token = "\x00" if is_null else f"[REDACTED:{_rule.rule_id}]"
+                if _rule.group == 0:
                     return token
                 full = match.group(0)
-                start = match.start(rule.group) - match.start(0)
-                end = match.end(rule.group) - match.start(0)
+                start = match.start(_rule.group) - match.start(0)
+                end = match.end(_rule.group) - match.start(0)
                 return full[:start] + token + full[end:]
             return _repl
 

@@ -23,7 +23,12 @@ from mcp.types import ToolAnnotations
 
 from remote_mcp.config import AppConfig
 from remote_mcp.security.audit import AuditLogger
-from remote_mcp.security.backup import BackupWriteError, create_unique_backup_root, prune_old_backups, safe_write_utf8_file
+from remote_mcp.security.backup import (
+    BackupWriteError,
+    create_unique_backup_root,
+    prune_old_backups,
+    safe_write_utf8_file,
+)
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
 from remote_mcp.security.secret_scanner import redact_line_secrets
 from remote_mcp.tools.fs_write import WriteRateLimiter

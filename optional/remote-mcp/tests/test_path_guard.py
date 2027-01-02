@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from remote_mcp.config import AppConfig, FeatureFlags, RootConfig, SecurityConfig, StorageConfig
+from remote_mcp.config import (
+    AppConfig,
+    FeatureFlags,
+    RootConfig,
+    SecurityConfig,
+    StorageConfig,
+)
 from remote_mcp.security.path_guard import PathGuard, PathGuardError
 
 
@@ -317,6 +323,7 @@ def test_symlink_escape_and_symlink_to_env_blocked(tmp_path: Path) -> None:
 def test_code_package_dirs_named_token_or_password_are_browsable_and_lean_config_loads(tmp_path: Path) -> None:
     """Package directories like pkg/token/ or src/password/ remain browsable while secrets inside stay blocked."""
     import json
+
     from remote_mcp.config import load_config
 
     guard, _, code, _ = _make_guard(tmp_path)

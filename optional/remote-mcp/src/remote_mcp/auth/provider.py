@@ -6,8 +6,6 @@ import secrets
 import time
 from urllib.parse import urlencode, urlparse
 
-from pydantic import AnyUrl
-
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -20,6 +18,7 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from pydantic import AnyUrl
 
 from remote_mcp.auth.store import OAuthStore, PendingAuthRequest, StoredAuthCode
 from remote_mcp.config import AppConfig

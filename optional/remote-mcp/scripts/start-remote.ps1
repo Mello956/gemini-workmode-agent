@@ -67,6 +67,20 @@ if ($Foreground) {
 }
 
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+
+# Rotate stdout/stderr logs if they exceed 10 MB before launching a new background instance
+$maxLogBytes = 10 * 1024 * 1024
+foreach ($logFile in @($OutLog, $ErrLog)) {
+    if (Test-Path -LiteralPath $logFile -PathType Leaf) {
+        try {
+            $logLen = (Get-Item -LiteralPath $logFile).Length
+            if ($logLen -gt $maxLogBytes) {
+                Move-Item -LiteralPath $logFile -Destination "$logFile.1" -Force
+            }
+        } catch {}
+    }
+}
+
 $argList = @("-m", "remote_mcp.cli", "serve", "--config", $ConfigPath, "--log-level", $LogLevel)
 $proc = Start-Process -FilePath $VenvPython -ArgumentList $argList -WorkingDirectory $ModuleRoot -WindowStyle Hidden -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog -PassThru
 

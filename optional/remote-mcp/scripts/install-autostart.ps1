@@ -43,11 +43,25 @@ if (-not (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
 }
 
 $psExe = (Get-Command "powershell.exe" -ErrorAction Stop).Source
-$taskCmd = "`"$psExe`" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$StartScript`" -ConfigPath `"$ConfigPath`""
+$taskArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$StartScript`" -ConfigPath `"$ConfigPath`""
+$taskCmd = "`"$psExe`" $taskArgs"
 
-& schtasks.exe /Create /TN $TaskName /TR $taskCmd /SC ONLOGON /RL LIMITED /F
-if ($LASTEXITCODE -ne 0) {
-    throw "schtasks.exe failed with exit code $LASTEXITCODE"
+$registered = $false
+try {
+    $action = New-ScheduledTaskAction -Execute $psExe -Argument $taskArgs
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+    $registered = $true
+} catch {
+    Write-Host "[INFO] Register-ScheduledTask unavailable; falling back to schtasks.exe: $($_.Exception.Message)" -ForegroundColor DarkYellow
+}
+
+if (-not $registered) {
+    & schtasks.exe /Create /TN $TaskName /TR $taskCmd /SC ONLOGON /RL LIMITED /F
+    if ($LASTEXITCODE -ne 0) {
+        throw "schtasks.exe failed with exit code $LASTEXITCODE"
+    }
 }
 
 Write-Host "[OK] Registered silent logon autostart task: $TaskName" -ForegroundColor Green

@@ -12,8 +12,8 @@ from pydantic import ValidationError
 import remote_mcp.config as cfg_mod
 from remote_mcp.cli import main as cli_main
 from remote_mcp.config import (
-    AuthConfig,
     TOTP_ENV_VAR,
+    AuthConfig,
     _totp_at,
     generate_totp_secret,
     hash_password,
@@ -200,7 +200,14 @@ def test_migrate_secrets_falls_back_to_secret_file_when_keyring_unavailable(
 
 
 def test_tier1b_writable_code_root_with_interpreter_requires_explicit_opt_in(tmp_path: Path) -> None:
-    from remote_mcp.config import AppConfig, CommandPreset, FeatureFlags, RootConfig, SafeCommandsConfig, StorageConfig
+    from remote_mcp.config import (
+        AppConfig,
+        CommandPreset,
+        FeatureFlags,
+        RootConfig,
+        SafeCommandsConfig,
+        StorageConfig,
+    )
 
     ws = tmp_path / "ws"
     ws.mkdir()

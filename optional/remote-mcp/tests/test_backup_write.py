@@ -7,7 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from remote_mcp.security.backup import BackupWriteError, create_unique_backup_root, safe_write_utf8_file
+from remote_mcp.security.backup import (
+    BackupWriteError,
+    create_unique_backup_root,
+    safe_write_utf8_file,
+)
 
 
 def test_new_file_written_utf8_no_bom(tmp_path: Path) -> None:

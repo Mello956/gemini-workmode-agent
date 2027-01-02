@@ -53,6 +53,27 @@ function ConvertFrom-SecureStringPlain([System.Security.SecureString]$Sec) {
     }
 }
 
+function Invoke-HashPasswordStdin([string]$Plain) {
+    $prevOutEnc = $OutputEncoding
+    $prevPyUtf8 = $env:PYTHONUTF8
+    try {
+        $OutputEncoding = $Utf8NoBom
+        $env:PYTHONUTF8 = "1"
+        $hashed = ($Plain | & $VenvPython -m remote_mcp.cli hash-password --stdin)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to hash master password (must be >= 12 chars)."
+        }
+        return ($hashed | Out-String).Trim()
+    } finally {
+        $OutputEncoding = $prevOutEnc
+        if ($null -eq $prevPyUtf8) {
+            Remove-Item Env:PYTHONUTF8 -ErrorAction SilentlyContinue
+        } else {
+            $env:PYTHONUTF8 = $prevPyUtf8
+        }
+    }
+}
+
 Write-Host "============================================================" -ForegroundColor DarkCyan
 Write-Host "  gemini-workmode-agent V2.0 - Remote MCP Setup" -ForegroundColor White
 Write-Host "============================================================" -ForegroundColor DarkCyan
@@ -126,10 +147,7 @@ $passwordHash = ""
 $plainPassword = $env:REMOTE_MCP_SETUP_PASSWORD
 
 if (-not [string]::IsNullOrWhiteSpace($plainPassword)) {
-    $passwordHash = ($plainPassword | & $VenvPython -m remote_mcp.cli hash-password --stdin)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to hash master password from REMOTE_MCP_SETUP_PASSWORD (must be >= 12 chars)."
-    }
+    $passwordHash = Invoke-HashPasswordStdin -Plain $plainPassword
 } elseif ($NonInteractive) {
     throw "In -NonInteractive mode, provide master password via env var REMOTE_MCP_SETUP_PASSWORD (min 12 chars)."
 } else {
@@ -143,12 +161,8 @@ if (-not [string]::IsNullOrWhiteSpace($plainPassword)) {
     if ($p1.Length -lt 12) {
         throw "Master password must be at least 12 characters."
     }
-    $passwordHash = ($p1 | & $VenvPython -m remote_mcp.cli hash-password --stdin)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to hash master password."
-    }
+    $passwordHash = Invoke-HashPasswordStdin -Plain $p1
 }
-$passwordHash = ($passwordHash | Out-String).Trim()
 
 $totpSecret = ""
 if ((-not $EnableTotp) -and (-not $NonInteractive)) {
@@ -292,6 +306,14 @@ if ($EnableBrowser) {
 $jsonText = $cfgObj | ConvertTo-Json -Depth 10
 Write-Utf8NoBom $ConfigPath ($jsonText + "`r`n")
 Write-Host "  -> [OK] Config written to: $ConfigPath" -ForegroundColor Green
+
+if ($EnableTotp) {
+    & $VenvPython -m remote_mcp.cli migrate-secrets --config $ConfigPath | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to migrate TOTP secret out of config.json."
+    }
+    Write-Host "  -> [OK] Migrated TOTP secret out of config.json into keyring (or totp.secret fallback)." -ForegroundColor Green
+}
 
 # [5/5] Validate config
 Write-Host "`n[5/5] Validating configuration..." -ForegroundColor Cyan

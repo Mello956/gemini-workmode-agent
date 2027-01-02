@@ -40,6 +40,7 @@ jobs:
         shell: pwsh
         run: |
           uv sync --extra dev
+          uv run ruff check src tests
           uv run pytest -v
 
       - name: Run V2.0 PowerShell ops & emergency-stop smoke tests

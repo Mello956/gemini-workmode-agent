@@ -86,6 +86,38 @@ try {
     }
     Assert-True (-not $stillUp) "Server is unreachable immediately after stop-remote.ps1"
 
+    Write-Host "`n[5/6] Testing view-audit.ps1 -BlockedOnly across >150 normal records..." -ForegroundColor Cyan
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('{"ts":"2027-01-01T00:00:00Z","event_type":"security_block","action":"read_file","status":"denied","target":"workspace:.env","detail":{"reason":"needle_block"}}')
+    for ($i = 0; $i -lt 160; $i++) {
+        [void]$sb.AppendLine('{"ts":"2027-01-01T00:01:00Z","event_type":"tool_call","action":"list_files","status":"ok","target":"workspace:.","detail":{}}')
+    }
+    [System.IO.File]::WriteAllText($AuditPath, $sb.ToString(), $utf8NoBom)
+    $blockedOut = (& $RemoteCli logs -ConfigPath $ConfigPath -BlockedOnly -Tail 5 -AsJson) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $blockedOut -match "needle_block") "logs -BlockedOnly finds security_block buried under 160 ok entries"
+
+    Write-Host "`n[6/6] Testing setup -EnableTotp auto-migrates totp_secret out of config.json..." -ForegroundColor Cyan
+    $totpDataDir = Join-Path $TempRoot "data-totp"
+    $totpCfgPath = Join-Path $totpDataDir "config.json"
+    $prevBackend = $env:PYTHON_KEYRING_BACKEND
+    try {
+        # Force keyring fail backend so test uses isolated totp.secret file without touching host Credential Manager
+        $env:PYTHON_KEYRING_BACKEND = "keyring.backends.fail.Keyring"
+        & $RemoteCli setup -ConfigPath $totpCfgPath -WorkspacePath $WsDir -Port ($TestPort + 1) -EnableTotp -SkipVenvSync -NonInteractive | Out-Null
+        Assert-True ($LASTEXITCODE -eq 0) "setup -EnableTotp exited 0"
+    } finally {
+        if ($null -eq $prevBackend) {
+            Remove-Item Env:PYTHON_KEYRING_BACKEND -ErrorAction SilentlyContinue
+        } else {
+            $env:PYTHON_KEYRING_BACKEND = $prevBackend
+        }
+    }
+    $totpCfgObj = [System.IO.File]::ReadAllText($totpCfgPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    Assert-True ($totpCfgObj.auth.totp_enabled -eq $true) "totp_enabled is true in config.json"
+    Assert-True ($null -eq $totpCfgObj.auth.totp_secret -or [string]::IsNullOrWhiteSpace([string]$totpCfgObj.auth.totp_secret)) "plaintext totp_secret is scrubbed from config.json"
+    Assert-True (Test-Path -LiteralPath (Join-Path $totpDataDir "totp.secret") -PathType Leaf) "totp.secret fallback file was created"
+
     Write-Host "`nALL V2.0 OPS SCRIPT SMOKE TESTS PASSED!" -ForegroundColor Green
     exit 0
 }
