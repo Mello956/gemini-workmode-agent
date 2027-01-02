@@ -28,7 +28,7 @@
     - 写 `.py` / `.mjs` / `.js` / `.json` / `.md` 一律使用**无 BOM UTF-8**：`[IO.File]::WriteAllText($path, $content, [Text.UTF8Encoding]::new($false))`
     - 写 `.ps1` 脚本优先保持源码纯 ASCII，若含中文必须使用**带 BOM UTF-8**：`[IO.File]::WriteAllText($path, $content, [Text.UTF8Encoding]::new($true))`（防止 PowerShell 5.1 按 GBK 解析吞双引号）。
     - 控制台命令输出中文前可加：`[Console]::OutputEncoding = [Text.Encoding]::UTF8`。
-- **包管理与离线复用优先**：Python 优先用 `uv` 管理虚拟环境（禁止全局 `pip install`），Node.js 优先用 `pnpm`（未安装则回退至 `npm`）。为避免误触发联网权限审批，运行脚本前**先用内置文件工具静态核查**依赖清单与本地环境（优先复用当前项目 `.venv`，无项目环境时直接复用工作区共享底座 `{{WORKSPACE_PATH}}\.venv` 及已有 `node_modules`）：① 依赖已就绪时，**最高优先级直接调用 `.venv\Scripts\python.exe -X utf8`**（底座已预装 `openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest` 等高频库；或用 `uv run --offline` / `pnpm --offline`），默认不申请网络权限；② 静态核查确认缺包时，切勿盲目离线试跑报错，应一次性列出完整缺包清单并合并为单次联网安装。
+- **包管理与离线复用优先**：Python 优先用 `uv` 管理虚拟环境（禁止全局 `pip install`），Node.js 优先用 `pnpm`（未安装则回退至 `npm`）。为避免误触发联网权限审批，运行脚本前**先用内置文件工具静态核查**依赖清单与本地环境（优先复用当前项目 `.venv`，无项目环境时直接复用工作区共享底座 `{{WORKSPACE_PATH}}\.venv` 及已有 `node_modules`）：① 依赖已就绪时，**最高优先级直接调用 `.venv\Scripts\python.exe -X utf8`**（底座已预装 `openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`pdfplumber`、`xlsxwriter`、`pillow`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest` 等 13 个高频库；或用 `uv run --offline` / `pnpm --offline`），默认不申请网络权限；② 静态核查确认缺包时，切勿盲目离线试跑报错，应一次性列出完整缺包清单并合并为单次联网安装。
 - **本机已探测可用的 CLI 工具清单**：
 {{DETECTED_TOOLS_SECTION}}
 

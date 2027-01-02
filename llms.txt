@@ -19,7 +19,7 @@ Do **NOT** read these files unless the user explicitly asks to inspect lockfiles
 
 ### A. V1 Installer, Templates & Client Profiles
 - `install.ps1` — Main Windows installer (pure ASCII source, UTF-8 no-BOM template rendering, `-Profile`, `-InitBaseVenv`, `-Force` backups, Junction/Symlink escape guard that preserves OneDrive placeholders).
-- `templates/AGENT_CORE.md.tpl` & `templates/core/AGENT_CORE.md.tpl` — Core operating manual rendered to `GEMINI.md` / `AGENTS.md` (anti-deadlock plain-text prompts, 3 client capability modes, Windows encoding/PowerShell rules, offline `.venv` reuse, prompt-injection defense).
+- `templates/core/AGENT_CORE.md.tpl` — Core operating manual rendered to `GEMINI.md` / `AGENTS.md` (anti-deadlock plain-text prompts via client profile, 3 client capability modes, Windows encoding/PowerShell rules, offline `.venv` reuse, prompt-injection defense).
 - `templates/profiles/{gemini-desktop,claude-desktop,codex}.md` — Client-specific profile overrides decoupled from core manual.
 - `templates/skills/{plan-and-execute,code-dev,doc-office,browser-agent}.md.tpl` — On-demand task skills.
 - `templates/clean-tmp.ps1.tpl` — Resets `workspace\tmp-browser` and `workspace\tmp-tasks`.
@@ -59,6 +59,6 @@ Do **NOT** read these files unless the user explicitly asks to inspect lockfiles
 - **Post-bind hardening**: `.\remote.ps1 lock` disables public DCR (`/register` returns `404`). Never mix `enable_tier2_browser=true` with script execution.
 
 ## 5. Recommended Scoped Review Prompts
-- **V1 only**: "Read `llms.txt`, then review `install.ps1` and `templates/AGENT_CORE.md.tpl` only."
+- **V1 only**: "Read `llms.txt`, then review `install.ps1` and `templates/core/AGENT_CORE.md.tpl` only."
 - **V2 security only**: "Read `llms.txt`, then audit `optional/remote-mcp/src/remote_mcp/security/{path_guard,backup,secret_scanner}.py` and `server.py`."
 - **V2 auth & tools**: "Read `llms.txt`, then review `optional/remote-mcp/src/remote_mcp/auth/` and `tools/`."

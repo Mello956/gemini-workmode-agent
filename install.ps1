@@ -120,6 +120,47 @@ function Resolve-UniqueBackupRoot([string]$WorkspacePath) {
     }
 }
 
+function Backup-ManagedFile([string]$Path, [string]$RelativePath) {
+    $backupDest = Join-Path $script:BackupRoot $RelativePath
+    if (-not (Test-PathUnderDirectory -CandidatePath $backupDest -BaseDirectory $script:BackupRoot)) {
+        throw "Backup path escapes backup root directory: '$RelativePath' -> '$backupDest'"
+    }
+
+    if (-not $script:BackupDirInitialized) {
+        if (Test-Path -LiteralPath $script:BackupRoot -PathType Leaf) {
+            throw "Cannot create backup directory because a file exists at: '$($script:BackupRoot)'"
+        }
+        if (-not (Test-Path -LiteralPath $script:BackupRoot)) {
+            New-Item -ItemType Directory -Force -Path $script:BackupRoot -ErrorAction Stop | Out-Null
+        }
+        if (-not (Test-Path -LiteralPath $script:BackupRoot -PathType Container)) {
+            throw "Backup directory verification failed: '$($script:BackupRoot)'"
+        }
+        $script:BackupDirInitialized = $true
+    }
+
+    $backupParent = Split-Path -Parent $backupDest
+    if (Test-Path -LiteralPath $backupParent -PathType Leaf) {
+        throw "Cannot create backup subdirectory because a file exists at: '$backupParent'"
+    }
+    if (-not (Test-Path -LiteralPath $backupParent)) {
+        New-Item -ItemType Directory -Force -Path $backupParent -ErrorAction Stop | Out-Null
+    }
+    if (-not (Test-Path -LiteralPath $backupParent -PathType Container)) {
+        throw "Backup subdirectory verification failed: '$backupParent'"
+    }
+
+    Copy-Item -LiteralPath $Path -Destination $backupDest -Force -ErrorAction Stop
+    if (-not (Test-Path -LiteralPath $backupDest -PathType Leaf)) {
+        throw "Backup copy verification failed for '$Path' -> '$backupDest'"
+    }
+    $script:BackedUpFiles.Add([PSCustomObject]@{
+        RelativePath = $RelativePath
+        BackupPath   = $backupDest
+    })
+    Write-Host "  -> [BACKUP] $RelativePath -> $backupDest" -ForegroundColor DarkGray
+}
+
 function Write-ManagedFile([string]$Path, [string]$Content, [string]$RelativePath) {
     if ([string]::IsNullOrWhiteSpace($RelativePath) -or [System.IO.Path]::IsPathRooted($RelativePath)) {
         throw "Invalid relative path for managed file: '$RelativePath'"
@@ -137,44 +178,7 @@ function Write-ManagedFile([string]$Path, [string]$Content, [string]$RelativePat
             return $false
         }
 
-        $backupDest = Join-Path $script:BackupRoot $RelativePath
-        if (-not (Test-PathUnderDirectory -CandidatePath $backupDest -BaseDirectory $script:BackupRoot)) {
-            throw "Backup path escapes backup root directory: '$RelativePath' -> '$backupDest'"
-        }
-
-        if (-not $script:BackupDirInitialized) {
-            if (Test-Path -LiteralPath $script:BackupRoot -PathType Leaf) {
-                throw "Cannot create backup directory because a file exists at: '$($script:BackupRoot)'"
-            }
-            if (-not (Test-Path -LiteralPath $script:BackupRoot)) {
-                New-Item -ItemType Directory -Force -Path $script:BackupRoot -ErrorAction Stop | Out-Null
-            }
-            if (-not (Test-Path -LiteralPath $script:BackupRoot -PathType Container)) {
-                throw "Backup directory verification failed: '$($script:BackupRoot)'"
-            }
-            $script:BackupDirInitialized = $true
-        }
-
-        $backupParent = Split-Path -Parent $backupDest
-        if (Test-Path -LiteralPath $backupParent -PathType Leaf) {
-            throw "Cannot create backup subdirectory because a file exists at: '$backupParent'"
-        }
-        if (-not (Test-Path -LiteralPath $backupParent)) {
-            New-Item -ItemType Directory -Force -Path $backupParent -ErrorAction Stop | Out-Null
-        }
-        if (-not (Test-Path -LiteralPath $backupParent -PathType Container)) {
-            throw "Backup subdirectory verification failed: '$backupParent'"
-        }
-
-        Copy-Item -LiteralPath $Path -Destination $backupDest -Force -ErrorAction Stop
-        if (-not (Test-Path -LiteralPath $backupDest -PathType Leaf)) {
-            throw "Backup copy verification failed for '$Path' -> '$backupDest'"
-        }
-        $script:BackedUpFiles.Add([PSCustomObject]@{
-            RelativePath = $RelativePath
-            BackupPath   = $backupDest
-        })
-        Write-Host "  -> [BACKUP] $RelativePath -> $backupDest" -ForegroundColor DarkGray
+        Backup-ManagedFile -Path $Path -RelativePath $RelativePath
     }
 
     try {
@@ -335,23 +339,30 @@ foreach ($sub in @("skills", "workspace\inbox", "workspace\outbox", "workspace\t
     }
 }
 
-$profileTplRel = "templates\profiles\$Profile.md"
-$profileFull = Join-Path $RepoRoot $profileTplRel
-if (-not (Test-Path -LiteralPath $profileFull -PathType Leaf)) {
-    throw "Client profile template not found: '$profileFull'"
+function Read-ClientProfileContent([string]$ProfileName) {
+    $profileTplRel = "templates\profiles\$ProfileName.md"
+    $profileFull = Join-Path $RepoRoot $profileTplRel
+    if (-not (Test-Path -LiteralPath $profileFull -PathType Leaf)) {
+        throw "Client profile template not found: '$profileFull'"
+    }
+    $content = (Read-Utf8File $profileFull).Trim()
+    $content = $content.Replace("{{WORKSPACE_PATH}}", $TargetPath)
+    $content = $content.Replace("{{WORKSPACE_PATH_POSIX}}", $TargetPathPosix)
+    return $content
 }
-$clientProfileSection = (Read-Utf8File $profileFull).Trim()
-$clientProfileSection = $clientProfileSection.Replace("{{WORKSPACE_PATH}}", $TargetPath)
-$clientProfileSection = $clientProfileSection.Replace("{{WORKSPACE_PATH_POSIX}}", $TargetPathPosix)
 
-function Expand-Template([string]$RelTemplatePath) {
+$hasExplicitProfile = $PSBoundParameters.ContainsKey("Profile")
+$defaultClientProfileSection = Read-ClientProfileContent -ProfileName $Profile
+
+function Expand-Template([string]$RelTemplatePath, [string]$ClientProfileContent = "") {
     $fullTpl = Join-Path $RepoRoot $RelTemplatePath
     $raw = Read-Utf8File $fullTpl
+    $profileBlock = if ($ClientProfileContent -ne "") { $ClientProfileContent } else { $defaultClientProfileSection }
     $rendered = $raw.Replace("{{WORKSPACE_PATH}}", $TargetPath)
     $rendered = $rendered.Replace("{{WORKSPACE_PATH_POSIX}}", $TargetPathPosix)
     $rendered = $rendered.Replace("{{DETECTED_TOOLS_SECTION}}", $detectedToolsSection)
     $rendered = $rendered.Replace("{{BROWSER_SKILL_SECTION}}", $browserSkillSection)
-    $rendered = $rendered.Replace("{{CLIENT_PROFILE_SECTION}}", $clientProfileSection)
+    $rendered = $rendered.Replace("{{CLIENT_PROFILE_SECTION}}", $profileBlock)
     return $rendered
 }
 
@@ -361,13 +372,18 @@ $script:BackupDirInitialized = $false
 $script:BackedUpFiles = New-Object System.Collections.Generic.List[object]
 $script:ModifiedFiles = New-Object System.Collections.Generic.List[string]
 
-# Core entry manuals (multi-client compatibility; composed from core + selected profile)
-$coreContent = Expand-Template "templates\core\AGENT_CORE.md.tpl"
-$entryFiles = @("GEMINI.md", "AGENTS.md")
-if ($IncludeClaude) {
-    $entryFiles += "CLAUDE.md"
+# Core entry manuals (auto-map per entry file unless -Profile was explicitly specified)
+$entryProfileMap = [ordered]@{
+    "GEMINI.md" = "gemini-desktop"
+    "AGENTS.md" = "codex"
 }
-foreach ($ef in $entryFiles) {
+if ($IncludeClaude) {
+    $entryProfileMap["CLAUDE.md"] = "claude-desktop"
+}
+foreach ($ef in $entryProfileMap.Keys) {
+    $entryProfileName = if ($hasExplicitProfile) { $Profile } else { $entryProfileMap[$ef] }
+    $entryProfileContent = Read-ClientProfileContent -ProfileName $entryProfileName
+    $coreContent = Expand-Template -RelTemplatePath "templates\core\AGENT_CORE.md.tpl" -ClientProfileContent $entryProfileContent
     $dest = Join-Path $TargetPath $ef
     [void](Write-ManagedFile -Path $dest -Content $coreContent -RelativePath $ef)
 }
@@ -390,6 +406,16 @@ foreach ($tplKey in $skillMaps.Keys) {
     $relSkill = $skillMaps[$tplKey]
     $destSkill = Join-Path $TargetPath $relSkill
     [void](Write-ManagedFile -Path $destSkill -Content (Expand-Template $tplKey) -RelativePath $relSkill)
+}
+
+if ($Force -and (-not $hasEgoCli)) {
+    $staleBrowserRel = "skills\browser-agent.md"
+    $staleBrowserPath = Join-Path $TargetPath $staleBrowserRel
+    if ((Test-Path -LiteralPath $staleBrowserPath -PathType Leaf) -and (Test-PathUnderDirectory -CandidatePath $staleBrowserPath -BaseDirectory $TargetPath)) {
+        Backup-ManagedFile -Path $staleBrowserPath -RelativePath $staleBrowserRel
+        Remove-Item -LiteralPath $staleBrowserPath -Force -ErrorAction Stop
+        Write-Host "  -> [CLEAN] Removed stale $staleBrowserRel (ego-browser not detected)" -ForegroundColor DarkYellow
+    }
 }
 
 # ------------------------------------------------------------
@@ -438,6 +464,16 @@ $launchPrompt = (Expand-Template $promptTplRel).Trim()
 $savedPromptFile = Join-Path $TargetPath "LAUNCH_PROMPT.txt"
 [void](Write-ManagedFile -Path $savedPromptFile -Content ($launchPrompt + "`r`n") -RelativePath "LAUNCH_PROMPT.txt")
 
+if (-not $NoClipboard) {
+    try {
+        Set-Clipboard -Value $launchPrompt
+        Write-Host "  -> [OK] Launch prompt ($resolvedLang) copied to Windows Clipboard!" -ForegroundColor Green
+    } catch {
+        Write-Host "  -> [INFO] Could not copy to clipboard automatically. Read it from: $savedPromptFile" -ForegroundColor DarkYellow
+    }
+}
+Write-Host "  -> Also saved a local copy at: $savedPromptFile" -ForegroundColor Gray
+
 if ($InitBaseVenv) {
     Write-Host "`n[OPT] Initializing pinned offline base .venv via uv.lock..." -ForegroundColor Cyan
     $baseVenvProject = Join-Path $RepoRoot "templates\base-venv"
@@ -468,16 +504,6 @@ if ($InitBaseVenv) {
         }
     }
 }
-
-if (-not $NoClipboard) {
-    try {
-        Set-Clipboard -Value $launchPrompt
-        Write-Host "  -> [OK] Launch prompt ($resolvedLang) copied to Windows Clipboard!" -ForegroundColor Green
-    } catch {
-        Write-Host "  -> [INFO] Could not copy to clipboard automatically. Read it from: $savedPromptFile" -ForegroundColor DarkYellow
-    }
-}
-Write-Host "  -> Also saved a local copy at: $savedPromptFile" -ForegroundColor Gray
 
 Write-Host "`n============================================================" -ForegroundColor DarkCyan
 Write-Host "  Setup Complete! Final 2 steps in your AI Desktop Client:" -ForegroundColor Green

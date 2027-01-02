@@ -8,7 +8,7 @@
 - **图片/扫描件 OCR**：`tesseract page-1.png stdout -l chi_sim+eng`
 - **Markdown ↔ Word / HTML**：`pandoc input.md -o output.docx`
 - **Office 文档转 PDF / 格式批转换**：`soffice --headless --convert-to pdf input.docx --outdir "{{WORKSPACE_PATH}}\workspace\outbox"`
-- **Excel / CSV / Word / PPT / PDF 精细读写与数据清洗**：优先直接调用工作区共享底座 `{{WORKSPACE_PATH}}\.venv\Scripts\python.exe -X utf8 script.py`（已预装 `openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`xlsxwriter`、`pillow`、`lxml` 等，纯离线免联网弹窗）；仅在底座缺失特殊库时，才集中单次联网安装或用 `uv run --with <pkg>`。
+- **Excel / CSV / Word / PPT / PDF 精细读写与数据清洗**：优先直接调用工作区共享底座 `{{WORKSPACE_PATH}}\.venv\Scripts\python.exe -X utf8 script.py`（已预装 `openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`pdfplumber`、`xlsxwriter`、`pillow`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest` 等 13 个高频库，纯离线免联网弹窗）；仅在底座缺失特殊库时，才集中单次联网安装或用 `uv run --with <pkg>`。
 - **JSON / SQLite 查询**：优先使用 `jq` 与 `sqlite3`。
 
 ## 2. 安全与交付规范

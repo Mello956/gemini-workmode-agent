@@ -90,7 +90,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 > **老用户升级说明**：已安装过旧版的用户拉取新代码后，需运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force` 更新工作区手册与技能文件。注意 `-Force` 会覆盖你在 `GEMINI.md`、`AGENTS.md`、`CLAUDE.md` 或 `skills/` 中手动修改过的自定义内容，覆盖前旧文件会自动备份到工作区的 `.backups\<yyyyMMdd-HHmmss>\` 目录下。
 
-> **可选预建离线 Python 底座（减少审批弹窗）**：如已安装 `uv`，运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -InitBaseVenv` 可在工作区预建 `.venv` 并安装常用办公/数据依赖（`openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`xlsxwriter`、`pillow`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest`），让日常 Python 脚本直接离线执行，减少包管理器查网审批弹窗。
+> **可选预建离线 Python 底座（减少审批弹窗）**：如已安装 `uv`，运行 `powershell -ExecutionPolicy Bypass -File .\install.ps1 -InitBaseVenv` 可在工作区预建 `.venv` 并安装 13 个常用办公/数据依赖（`openpyxl`、`pandas`、`python-docx`、`python-pptx`、`pypdf`、`pdfplumber`、`xlsxwriter`、`pillow`、`pyyaml`、`requests`、`beautifulsoup4`、`lxml`、`pytest`），让日常 Python 脚本直接离线执行，减少包管理器查网审批弹窗。
 
 ### 第 2 步：在 Gemini 客户端粘贴一次启动指令（后续对话复用）
 
@@ -149,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```bash
    mkdir -p ~/AI-Workspace/skills ~/AI-Workspace/workspace/{inbox,outbox,tmp-browser,tmp-tasks}
    ```
-2. 将仓库 `templates/AGENT_CORE.md.tpl` 复制为 `~/AI-Workspace/GEMINI.md`（及 `AGENTS.md`），将 `templates/skills/*.tpl` 复制到 `~/AI-Workspace/skills/*.md`（去掉 `.tpl` 后缀），并把文件中的 `{{WORKSPACE_PATH}}` 和 `{{WORKSPACE_PATH_POSIX}}` 批量替换为你实际的绝对路径（如 `/Users/yourname/AI-Workspace`），按本机实际情况填写 `{{DETECTED_TOOLS_SECTION}}`。
+2. 将仓库 `templates/core/AGENT_CORE.md.tpl` 复制为 `~/AI-Workspace/GEMINI.md`（及 `AGENTS.md`），将 `templates/skills/*.tpl` 复制到 `~/AI-Workspace/skills/*.md`（去掉 `.tpl` 后缀），把文件中的 `{{WORKSPACE_PATH}}`、`{{WORKSPACE_PATH_POSIX}}` 批量替换为你实际的绝对路径（如 `/Users/yourname/AI-Workspace`），按本机实际情况填写 `{{DETECTED_TOOLS_SECTION}}` 与 `{{BROWSER_SKILL_SECTION}}`，并将 `{{CLIENT_PROFILE_SECTION}}` 替换为 `templates/profiles/gemini-desktop.md`（或对应客户端 Profile）的内容。
 3. 打开 `prompts/launch-prompt.zh.txt`（或 `.en.txt`），将 `{{WORKSPACE_PATH}}` 替换为你的工作区路径后粘贴到客户端自定义指令中即可。
 
 ---

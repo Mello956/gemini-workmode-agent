@@ -283,10 +283,23 @@ try {
     Assert-True (Test-Path -LiteralPath (Join-Path $RepoRoot "templates\base-venv\uv.lock") -PathType Leaf) "T11 templates/base-venv/uv.lock exists"
     Assert-True ($installerSource -match "uv sync --frozen --no-dev") "T11 install.ps1 enforces frozen uv.lock sync for -InitBaseVenv"
 
-    # Test 12: Client profiles decoupling (-Profile default gemini-desktop vs -Profile codex)
-    Write-Host "`n[Test 12] Client profile decoupling (default gemini-desktop vs -Profile codex)..." -ForegroundColor Cyan
+    # Test 12: Client profiles decoupling (auto per-entry mapping vs explicit -Profile codex)
+    Write-Host "`n[Test 12] Client profile decoupling (auto per-entry mapping vs -Profile codex)..." -ForegroundColor Cyan
     $defaultGeminiText = [System.IO.File]::ReadAllText($geminiPath, [System.Text.Encoding]::UTF8)
-    Assert-True ($defaultGeminiText.Contains("gemini-desktop")) "T12 default install includes gemini-desktop profile"
+    Assert-True ($defaultGeminiText.Contains("gemini-desktop")) "T12 default install includes gemini-desktop profile in GEMINI.md"
+    $defaultAgentsText = [System.IO.File]::ReadAllText($agentsPath, [System.Text.Encoding]::UTF8)
+    Assert-True ($defaultAgentsText.Contains("Codex / CLI Agent")) "T12 default install auto-maps codex profile to AGENTS.md"
+
+    $t12AutoDir = New-IsolatedTempDir "gwa-t12-automap"
+    $ExtraTempDirs.Add($t12AutoDir)
+    $r12Auto = Invoke-Installer @("-TargetPath", $t12AutoDir, "-IncludeClaude", "-NonInteractive", "-NoPin", "-NoClipboard")
+    Assert-True ($r12Auto.ExitCode -eq 0) "T12 auto-map install with -IncludeClaude exited with code 0"
+    $autoGemini = [System.IO.File]::ReadAllText((Join-Path $t12AutoDir "GEMINI.md"), [System.Text.Encoding]::UTF8)
+    $autoAgents = [System.IO.File]::ReadAllText((Join-Path $t12AutoDir "AGENTS.md"), [System.Text.Encoding]::UTF8)
+    $autoClaude = [System.IO.File]::ReadAllText((Join-Path $t12AutoDir "CLAUDE.md"), [System.Text.Encoding]::UTF8)
+    Assert-True ($autoGemini.Contains("gemini-desktop")) "T12 auto-map GEMINI.md contains gemini-desktop"
+    Assert-True ($autoAgents.Contains("Codex / CLI Agent")) "T12 auto-map AGENTS.md contains Codex / CLI Agent"
+    Assert-True ($autoClaude.Contains("Claude Desktop")) "T12 auto-map CLAUDE.md contains Claude Desktop"
 
     $t12CodexDir = New-IsolatedTempDir "gwa-t12-codex"
     $ExtraTempDirs.Add($t12CodexDir)
@@ -297,8 +310,60 @@ try {
     Assert-True (-not $codexAgentsText.Contains("gemini-desktop")) "T12 codex AGENTS.md excludes gemini-desktop workaround section"
     Assert-True (-not ($codexAgentsText -match '\{\{[^}]+\}\}')) "T12 codex AGENTS.md has no unresolved placeholders"
 
+    # Test 13: Legacy template removed, base-venv deps match docs, and stale browser-agent cleanup
+    Write-Host "`n[Test 13] Legacy template removal, base-venv package parity, and stale skill cleanup..." -ForegroundColor Cyan
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "templates\AGENT_CORE.md.tpl"))) "T13 legacy templates/AGENT_CORE.md.tpl was removed"
+
+    $pyprojectText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates\base-venv\pyproject.toml"), [System.Text.Encoding]::UTF8)
+    $coreTplText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates\core\AGENT_CORE.md.tpl"), [System.Text.Encoding]::UTF8)
+    $docOfficeTplText = [System.IO.File]::ReadAllText((Join-Path $RepoRoot "templates\skills\doc-office.md.tpl"), [System.Text.Encoding]::UTF8)
+    $declaredPackages = @("openpyxl", "pandas", "python-docx", "python-pptx", "pypdf", "pdfplumber", "xlsxwriter", "pillow", "pyyaml", "requests", "beautifulsoup4", "lxml", "pytest")
+    foreach ($pkg in $declaredPackages) {
+        Assert-True ($pyprojectText -match ('"' + [regex]::Escape($pkg) + '[><=~! ]')) "T13 base-venv pyproject.toml includes $pkg"
+        Assert-True ($coreTplText.Contains("``$pkg``")) "T13 AGENT_CORE.md.tpl lists $pkg"
+        Assert-True ($docOfficeTplText.Contains("``$pkg``")) "T13 doc-office.md.tpl lists $pkg"
+    }
+
+    $t13SkillDir = New-IsolatedTempDir "gwa-t13-stale-skill"
+    $ExtraTempDirs.Add($t13SkillDir)
+    $prevPath = $env:PATH
+    try {
+        $egoCmd = Get-Command "ego-browser" -ErrorAction SilentlyContinue
+        if ($null -ne $egoCmd) {
+            $egoDir = (Split-Path -Parent $egoCmd.Source).TrimEnd('\', '/')
+            $filteredParts = @($env:PATH -split ';' | Where-Object {
+                if (-not $_) { return $false }
+                if ($_.TrimEnd('\', '/') -eq $egoDir) { return $false }
+                try {
+                    return (-not (Test-Path -LiteralPath (Join-Path $_ "ego-browser.exe") -ErrorAction SilentlyContinue))
+                } catch {
+                    return $true
+                }
+            })
+            $env:PATH = ($filteredParts -join ';')
+        }
+        $r13Init = Invoke-Installer @("-TargetPath", $t13SkillDir, "-NonInteractive", "-NoPin", "-NoClipboard")
+        Assert-True ($r13Init.ExitCode -eq 0) "T13 stale skill setup install succeeded"
+        $staleSkillFile = Join-Path $t13SkillDir "skills\browser-agent.md"
+        $staleSentinel = "STALE_BROWSER_AGENT_SKILL"
+        [System.IO.File]::WriteAllText($staleSkillFile, $staleSentinel, $Utf8NoBom)
+        $r13Clean = Invoke-Installer @("-TargetPath", $t13SkillDir, "-NonInteractive", "-NoPin", "-NoClipboard", "-Force")
+        Assert-True ($r13Clean.ExitCode -eq 0) "T13 -Force rerun without ego-browser succeeded"
+        Assert-True (-not (Test-Path -LiteralPath $staleSkillFile)) "T13 stale skills/browser-agent.md was removed"
+        $staleBaks = @(Get-ChildItem -LiteralPath (Join-Path $t13SkillDir ".backups") -Recurse -Filter "browser-agent.md" -File)
+        Assert-True ($staleBaks.Count -eq 1) "T13 stale browser-agent.md was backed up before removal"
+        Assert-True ([System.IO.File]::ReadAllText($staleBaks[0].FullName, [System.Text.Encoding]::UTF8) -eq $staleSentinel) "T13 backed-up browser-agent.md matches original content"
+    } finally {
+        $env:PATH = $prevPath
+    }
+
+    # Verify clipboard copy happens before optional -InitBaseVenv execution
+    $clipIdx = $installerSource.IndexOf("Set-Clipboard -Value `$launchPrompt")
+    $venvIdx = $installerSource.IndexOf("if (`$InitBaseVenv)")
+    Assert-True ($clipIdx -gt 0 -and $venvIdx -gt $clipIdx) "T13 Set-Clipboard runs before optional -InitBaseVenv"
+
     Write-Host "`n============================================================" -ForegroundColor DarkCyan
-    Write-Host "  ALL V1.1 SELF-TESTS PASSED (12/12 groups)!" -ForegroundColor Green
+    Write-Host "  ALL V1.1 SELF-TESTS PASSED (13/13 groups)!" -ForegroundColor Green
     Write-Host "============================================================" -ForegroundColor DarkCyan
     exit 0
 }

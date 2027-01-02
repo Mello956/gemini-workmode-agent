@@ -17,10 +17,10 @@ If a user gives you this repository URL (or clones it for you) and asks you to *
   - Optional flags:
     - `-TargetPath "<path>"` — if the user asked for a custom workspace path (defaults to `D:\_AI-Workspace`, or `~\_AI-Workspace` if no `D:\`).
     - `-IncludeClaude` — if the user also uses Claude Desktop (`CLAUDE.md`).
-    - `-InitBaseVenv` — recommended if `uv` is installed: pre-builds `<TargetPath>\.venv` with common office/data packages (`pandas`, `openpyxl`, `python-docx`, `python-pptx`, `pypdf`, `xlsxwriter`, `pillow`, `pyyaml`, `requests`, `beautifulsoup4`, `lxml`, `pytest`) so daily Python scripts run offline without triggering package-manager network prompts.
+    - `-InitBaseVenv` — recommended if `uv` is installed: pre-builds `<TargetPath>\.venv` with 13 common office/data packages (`pandas`, `openpyxl`, `python-docx`, `python-pptx`, `pypdf`, `pdfplumber`, `xlsxwriter`, `pillow`, `pyyaml`, `requests`, `beautifulsoup4`, `lxml`, `pytest`) so daily Python scripts run offline without triggering package-manager network prompts.
     - `-Force` — only when updating an existing installation. Without `-Force`, `-NonInteractive` skips existing managed files (prints `[SKIP]`). When overwriting with `-Force`, old files are automatically backed up to `<TargetPath>\.backups\<yyyyMMdd-HHmmss>\` (and files in `workspace\inbox` / `workspace\outbox` are never touched).
 - **On macOS / Linux**:
-  Follow the 3-step manual setup in `README.md` / `README_EN.md`: create `~/AI-Workspace/skills` and `~/AI-Workspace/workspace/{inbox,outbox,tmp-browser,tmp-tasks}`, copy `templates/AGENT_CORE.md.tpl` to `GEMINI.md` and `AGENTS.md`, copy `templates/skills/*.tpl` (excluding `browser-agent.md.tpl` if `ego-browser` is not installed), and replace `{{WORKSPACE_PATH}}`, `{{WORKSPACE_PATH_POSIX}}`, `{{DETECTED_TOOLS_SECTION}}`, and `{{BROWSER_SKILL_SECTION}}`.
+  Follow the 3-step manual setup in `README.md` / `README_EN.md`: create `~/AI-Workspace/skills` and `~/AI-Workspace/workspace/{inbox,outbox,tmp-browser,tmp-tasks}`, copy `templates/core/AGENT_CORE.md.tpl` to `GEMINI.md` and `AGENTS.md`, copy `templates/skills/*.tpl` (excluding `browser-agent.md.tpl` if `ego-browser` is not installed), and replace `{{WORKSPACE_PATH}}`, `{{WORKSPACE_PATH_POSIX}}`, `{{DETECTED_TOOLS_SECTION}}`, `{{BROWSER_SKILL_SECTION}}`, and `{{CLIENT_PROFILE_SECTION}}` (using `templates/profiles/*.md`).
 
 ## 3. Check `ego-browser` & Report Limitations
 - Check the installer output (or run `Get-Command ego-browser` / `which ego-browser`).

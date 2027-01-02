@@ -89,7 +89,7 @@ What `install.ps1` does automatically:
 
 > **Upgrading Existing Workspaces**: After pulling updates, existing users should run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -Force` to refresh workspace manuals and skills. Note that `-Force` overwrites custom edits made inside `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`, or `skills/`; existing files are backed up to `.backups\<yyyyMMdd-HHmmss>\` before overwriting.
 
-> **Optional Offline Python Base (Fewer Approval Pop-ups)**: If `uv` is installed, run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -InitBaseVenv` to pre-build `.venv` with common office/data packages (`openpyxl`, `pandas`, `python-docx`, `python-pptx`, `pypdf`, `xlsxwriter`, `pillow`, `pyyaml`, `requests`, `beautifulsoup4`, `lxml`, `pytest`) so daily Python scripts run offline without triggering package-manager network prompts.
+> **Optional Offline Python Base (Fewer Approval Pop-ups)**: If `uv` is installed, run `powershell -ExecutionPolicy Bypass -File .\install.ps1 -InitBaseVenv` to pre-build `.venv` with 13 common office/data packages (`openpyxl`, `pandas`, `python-docx`, `python-pptx`, `pypdf`, `pdfplumber`, `xlsxwriter`, `pillow`, `pyyaml`, `requests`, `beautifulsoup4`, `lxml`, `pytest`) so daily Python scripts run offline without triggering package-manager network prompts.
 
 ### Step 2: Paste the launch instruction once in Gemini
 
@@ -145,7 +145,7 @@ While purpose-built to solve Gemini Desktop Work Mode's pain points, the workspa
    ```bash
    mkdir -p ~/AI-Workspace/skills ~/AI-Workspace/workspace/{inbox,outbox,tmp-browser,tmp-tasks}
    ```
-2. Copy `templates/AGENT_CORE.md.tpl` to `~/AI-Workspace/GEMINI.md` (and `AGENTS.md`), copy `templates/skills/*.tpl` to `~/AI-Workspace/skills/*.md` (strip `.tpl`), and replace `{{WORKSPACE_PATH}}` / `{{WORKSPACE_PATH_POSIX}}` with your absolute path (e.g. `/Users/you/AI-Workspace`), filling in `{{DETECTED_TOOLS_SECTION}}` with your local CLIs.
+2. Copy `templates/core/AGENT_CORE.md.tpl` to `~/AI-Workspace/GEMINI.md` (and `AGENTS.md`), copy `templates/skills/*.tpl` to `~/AI-Workspace/skills/*.md` (strip `.tpl`), replace `{{WORKSPACE_PATH}}` / `{{WORKSPACE_PATH_POSIX}}` with your absolute path (e.g. `/Users/you/AI-Workspace`), fill in `{{DETECTED_TOOLS_SECTION}}` and `{{BROWSER_SKILL_SECTION}}`, and replace `{{CLIENT_PROFILE_SECTION}}` with the content of `templates/profiles/gemini-desktop.md` (or the matching client profile).
 3. Replace `{{WORKSPACE_PATH}}` in `prompts/launch-prompt.en.txt` and paste it into your client's custom instructions.
 
 ---
